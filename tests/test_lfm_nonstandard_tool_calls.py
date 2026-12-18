@@ -2,10 +2,19 @@ import mlx_lfm_demo.lfm_chat as lfm_chat_module
 from mlx_lfm_demo.lfm_chat import LfmChat
 
 
-def test_execute_tool_calls_accepts_lfm_nonstandard_tool_call(monkeypatch):
+def test_execute_tool_calls_accepts_lfm3_xml_tool_call(monkeypatch):
     raw_tool_call = (
-        '<|tool_call_start|>[write_file(file_path="./tmp/date_script.sh", '
-        'content="#!/bin/bash\\ndate")]<|tool_call_end|>'
+        "<tool_call>\n"
+        "<function=write_file>\n"
+        "<parameter=file_path>\n"
+        "./share/tmp/date_script.sh\n"
+        "</parameter>\n"
+        "<parameter=content>\n"
+        "#!/bin/bash\n"
+        "date\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
     )
     seen = {}
 
@@ -25,10 +34,18 @@ def test_execute_tool_calls_accepts_lfm_nonstandard_tool_call(monkeypatch):
     assert updated[-1] == {"role": "tool", "content": '"SUCCESS"'}
 
 
-def test_execute_tool_call_passes_through_nonstandard_payload(monkeypatch):
+def test_execute_tool_call_passes_through_xml_payload(monkeypatch):
     raw_tool_call = (
-        '<|tool_call_start|>[linux(script_file_name="./tmp/date_script.sh", '
-        'action="run")]<|tool_call_end|>'
+        "<tool_call>\n"
+        "<function=linux>\n"
+        "<parameter=script_file_name>\n"
+        "./share/tmp/date_script.sh\n"
+        "</parameter>\n"
+        "<parameter=action>\n"
+        "run\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
     )
 
     def fake_tool_call(content):

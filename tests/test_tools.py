@@ -10,6 +10,7 @@ from mlx_lfm_demo.tools import (
     handle_clean_tmp,
     parse_tool_args,
     tool_call,
+    extract_xml_tool_calls,
     SANDBOX_ROOT,
     SHARE_ROOT,
     SHARE_TMP,
@@ -340,9 +341,7 @@ def test_tool_call_write_file_decodes_embedded_double_quotes():
 
 
 def test_tool_call_supports_outer_wrappers_and_trailing_text():
-    # The model typically wraps calls with <|tool_call_start|>[ ... ]<|tool_call_end|>
-    # and may append commentary afterwards. The parser must only consume the
-    # balanced parentheses for the tool call itself.
+    # Legacy LFM2.5 pythonic wrappers remain supported as a fallback.
     wrapped = (
         '<|tool_call_start|>[write_file(file_path="./share/tmp/_w.txt", '
         'content="a\\nb")]<|tool_call_end|> and some trailing commentary '
@@ -356,6 +355,93 @@ def test_tool_call_supports_outer_wrappers_and_trailing_text():
     try:
         with open(abs_path, "r") as f:
             assert f.read() == "a\nb"
+    finally:
+        os.remove(abs_path)
+
+
+def test_extract_xml_tool_calls_parses_lfm3_write_file():
+    raw = (
+        "<think>writing a script</think>\n"
+        "<tool_call>\n"
+        "<function=write_file>\n"
+        "<parameter=file_path>\n"
+        "./share/tmp/_xml.sh\n"
+        "</parameter>\n"
+        "<parameter=content>\n"
+        "#!/bin/sh\n"
+        "date\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+    calls = extract_xml_tool_calls(raw)
+    assert len(calls) == 1
+    assert calls[0]["name"] == "write_file"
+    assert calls[0]["arguments"]["file_path"] == "./share/tmp/_xml.sh"
+    assert calls[0]["arguments"]["content"] == "#!/bin/sh\ndate"
+
+
+def test_tool_call_xml_write_file_and_linux():
+    write_xml = (
+        "<tool_call>\n"
+        "<function=write_file>\n"
+        "<parameter=file_path>\n"
+        "./share/tmp/_xml_run.sh\n"
+        "</parameter>\n"
+        "<parameter=content>\n"
+        "#!/bin/sh\n"
+        "echo ok\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+    assert json.loads(tool_call(write_xml)) == "SUCCESS"
+    abs_path = os.path.join(SHARE_TMP, "_xml_run.sh")
+    try:
+        with open(abs_path, "r") as f:
+            assert f.read() == "#!/bin/sh\necho ok"
+
+        linux_xml = (
+            "<tool_call>\n"
+            "<function=linux>\n"
+            "<parameter=script_file_name>\n"
+            "./share/tmp/_xml_run.sh\n"
+            "</parameter>\n"
+            "<parameter=action>\n"
+            "run\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        result = json.loads(tool_call(linux_xml))
+        assert result["exit_code"] == 0
+        assert "ok" in result["stdout"]
+    finally:
+        if os.path.exists(abs_path):
+            os.remove(abs_path)
+
+
+def test_tool_call_prefers_xml_over_pythonic_when_both_present():
+    # If an assistant message somehow contains both formats, XML wins.
+    mixed = (
+        "<tool_call>\n"
+        "<function=write_file>\n"
+        "<parameter=file_path>\n"
+        "./share/tmp/_prefer_xml.txt\n"
+        "</parameter>\n"
+        "<parameter=content>\n"
+        "from-xml\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>\n"
+        '<|tool_call_start|>[write_file(file_path="./share/tmp/_prefer_xml.txt", '
+        'content="from-pythonic")]<|tool_call_end|>'
+    )
+    assert json.loads(tool_call(mixed)) == "SUCCESS"
+    abs_path = os.path.join(SHARE_TMP, "_prefer_xml.txt")
+    try:
+        with open(abs_path, "r") as f:
+            assert f.read() == "from-xml"
     finally:
         os.remove(abs_path)
 

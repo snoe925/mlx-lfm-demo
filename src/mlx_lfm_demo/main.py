@@ -189,7 +189,7 @@ def main():
             previous_conversation = list(conversation)
             # Surface a clear "model running" marker before each
             # model invocation so the user knows why the CLI is
-            # unresponsive (mlx_lm's stream_generate can take a
+            # unresponsive (mlx_vlm's stream_generate can take a
             # noticeable amount of time to start producing output).
             print("model", flush=True)
             conversation = chat.chat(conversation)
@@ -251,7 +251,7 @@ def main():
                     previous_conversation = list(conversation)
                     # Surface a clear "model running" marker before each
                     # model invocation so the user knows why the CLI is
-                    # unresponsive (mlx_lm's stream_generate can take a
+                    # unresponsive (mlx_vlm's stream_generate can take a
                     # noticeable amount of time to start producing output).
                     print("model", flush=True)
                     conversation = chat.chat(conversation)

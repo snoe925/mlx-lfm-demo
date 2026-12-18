@@ -592,42 +592,127 @@ def _extract_args_span(tool_call_str):
     return None
 
 
-def tool_call(tool_call_str):
-    """
-    Parse a tool-call string and dispatch it to the matching handler.
+# LFM3 / qwen3_coder XML tool-call markers.
+TOOL_CALL_XML_START = "<tool_call>"
+TOOL_CALL_XML_END = "</tool_call>"
+_FUNCTION_XML_RE = re.compile(
+    r"<function=([^>]+)>(.*?)</function>", re.DOTALL | re.IGNORECASE
+)
+_PARAMETER_XML_RE = re.compile(
+    r"<parameter=([^>]+)>(.*?)</parameter>", re.DOTALL | re.IGNORECASE
+)
+_TOOL_CALL_XML_RE = re.compile(
+    r"<tool_call>(.*?)</tool_call>", re.DOTALL | re.IGNORECASE
+)
 
-    Input looks like (the wrappers are optional):
+
+def _strip_xml_param_value(value: str) -> str:
+    """Normalize a qwen3_coder / LFM3 parameter body.
+
+    Liquid's examples wrap values with a leading/trailing newline inside the
+    parameter tags. Strip one outer newline pair so ``content`` for scripts
+    keeps the intended shebang line without an extra blank first line, while
+    preserving interior newlines.
+    """
+    if value.startswith("\n"):
+        value = value[1:]
+    if value.endswith("\n"):
+        value = value[:-1]
+    return value
+
+
+def extract_xml_tool_calls(text: str) -> list[dict]:
+    """
+    Parse LFM3 XML / qwen3_coder tool calls from model output.
+
+    Expected shape::
+
+        <tool_call>
+        <function=write_file>
+        <parameter=file_path>
+        ./share/tmp/run.sh
+        </parameter>
+        <parameter=content>
+        #!/bin/sh
+        date
+        </parameter>
+        </function>
+        </tool_call>
+
+    Returns a list of ``{"name": str, "arguments": dict}``. Empty when no
+    well-formed XML tool call is present.
+    """
+    if not isinstance(text, str) or TOOL_CALL_XML_START not in text:
+        return []
+
+    calls = []
+    for block in _TOOL_CALL_XML_RE.findall(text):
+        for func_name, func_body in _FUNCTION_XML_RE.findall(block):
+            params = {}
+            for param_name, param_value in _PARAMETER_XML_RE.findall(func_body):
+                params[param_name.strip()] = _strip_xml_param_value(param_value)
+            calls.append({"name": func_name.strip(), "arguments": params})
+    return calls
+
+
+def _dispatch_tool(tool_name: str, params: dict) -> str:
+    handler = TOOL_HANDLERS.get(tool_name)
+    if not handler:
+        return json.dumps({"error": f"Unknown tool: {tool_name}"})
+    result = handler(params)
+    if isinstance(result, (dict, list)):
+        return json.dumps(result)
+    return json.dumps(str(result))
+
+
+def _tool_call_xml(tool_call_str: str) -> str | None:
+    """Dispatch the first XML tool call, or return None if none found."""
+    calls = extract_xml_tool_calls(tool_call_str)
+    if not calls:
+        return None
+    call = calls[0]
+    return _dispatch_tool(call["name"], call["arguments"])
+
+
+def _tool_call_pythonic(tool_call_str: str) -> str:
+    """
+    Legacy LFM2.5 pythonic path (kept as a fallback for older transcripts).
+
+    Input looks like (the wrappers are optional)::
 
         <|tool_call_start|>[tool_name(key="value", key2="value")]<|tool_call_end|>
 
     Values are C-style double-quoted strings; parse_tool_args() decodes the
-    common escape sequences (\\n, \\t, \\r, \\0, \\\\, \\", \\'). Any other
-    backslash escape is preserved literally.
+    common escape sequences.
+    """
+    match = re.search(r"(\w+)\(", tool_call_str)
+    if not match:
+        return json.dumps({"error": "Invalid tool call format"})
+
+    tool_name = match.group(1)
+    args_str = _extract_args_span(tool_call_str[match.start() :])
+    if args_str is None:
+        return json.dumps(
+            {"error": "Invalid tool call format: unbalanced parentheses"}
+        )
+
+    params = parse_tool_args(args_str)
+    return _dispatch_tool(tool_name, params)
+
+
+def tool_call(tool_call_str):
+    """
+    Parse a tool-call string and dispatch it to the matching handler.
+
+    Prefers LFM3 XML / qwen3_coder (``<tool_call>`` / ``<function=`` /
+    ``<parameter=``). Falls back to the older LFM2.5 pythonic
+    ``name(key="value")`` form when no XML call is present.
     """
     try:
-        match = re.search(r"(\w+)\(", tool_call_str)
-        if not match:
-            return json.dumps({"error": "Invalid tool call format"})
-
-        tool_name = match.group(1)
-        handler = TOOL_HANDLERS.get(tool_name)
-
-        if not handler:
-            return json.dumps({"error": f"Unknown tool: {tool_name}"})
-
-        args_str = _extract_args_span(tool_call_str[match.start() :])
-        if args_str is None:
-            return json.dumps(
-                {"error": "Invalid tool call format: unbalanced parentheses"}
-            )
-
-        params = parse_tool_args(args_str)
-        result = handler(params)
-
-        if isinstance(result, (dict, list)):
-            return json.dumps(result)
-        return json.dumps(str(result))
-
+        xml_result = _tool_call_xml(tool_call_str)
+        if xml_result is not None:
+            return xml_result
+        return _tool_call_pythonic(tool_call_str)
     except Exception as e:
         return json.dumps({"error": f"Execution failed: {str(e)}"})
 

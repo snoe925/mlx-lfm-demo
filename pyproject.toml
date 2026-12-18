@@ -10,7 +10,8 @@ license = "MIT"
 requires-python = ">=3.13"
 dependencies = [
     "mlx>=0.31.1",
-    "mlx-lm",
+    # Liquid routes LFM3 Apple Silicon through mlx-vlm (not mlx-lm).
+    "mlx-vlm==0.8.0",
     "qemu.qmp",
     "ruff>=0.15.10",
     "transformers>=5.5.0",
