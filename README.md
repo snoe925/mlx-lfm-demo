@@ -3,6 +3,21 @@ LiquidAI LFM in MLX
 
 Run the LiquidAI LFM model giving it some linux super powers in QEMU.
 
+## Model
+
+Default checkpoint: [`LiquidAI/LFM2.5-2.6B-MLX-4bit`](https://huggingface.co/LiquidAI/LFM2.5-2.6B-MLX-4bit)
+(official Liquid AI MLX 4-bit build of [LFM2.5-2.6B](https://huggingface.co/LiquidAI/LFM2.5-2.6B)).
+
+| | |
+| --- | --- |
+| Parameters | 2.69B |
+| MLX 4-bit weights | ~1.47 GB |
+| Memory target | Fits ~8 GB Apple Silicon unified memory with room for context |
+| Loader | `mlx_lm.load` (same path as before) |
+
+Override at construction time with `LfmChat(model_name="...")` if you want another
+Liquid / MLX checkpoint.
+
 # Unsafe tool calls
 THIS PROGRAM MAKES UNSAFE AI TOOL CALLS
 

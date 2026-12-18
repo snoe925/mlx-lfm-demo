@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 from typing import List, Dict, Any, Optional
 import json
 from mlx_lm import load, stream_generate
+from .model import DEFAULT_MODEL_NAME
 from .tools import tool_call, TOOLS
 
 TOOL_START_TOKEN = "<|tool_call_start|>"
@@ -21,8 +22,7 @@ class BaseChat(ABC):
 
 class Chat(BaseChat):
     def __init__(self, model_name: Optional[str] = None):
-        #self.model_name = model_name or "LiquidAI/LFM2.5-1.2B-Instruct"
-        self.model_name = model_name or "LiquidAI/LFM2.5-8B-A1B"
+        self.model_name = model_name or DEFAULT_MODEL_NAME
         self.model = None
         self.tokenizer = None
         self.tools = TOOLS

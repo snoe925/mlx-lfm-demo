@@ -3,6 +3,7 @@ from typing import List, Dict, Any, Optional
 from mlx_lm import stream_generate
 
 from .chat import Chat
+from .model import DEFAULT_MODEL_NAME
 from .tools import tool_call
 
 TOOL_START_TOKEN = "<|tool_call_start|>"
@@ -11,7 +12,7 @@ TOOL_END_TOKEN = "<|tool_call_end|>"
 
 class LfmChat(Chat):
     def __init__(self, model_name: Optional[str] = None):
-        resolved_model_name = model_name or "LiquidAI/LFM2.5-1.2B-Instruct"
+        resolved_model_name = model_name or DEFAULT_MODEL_NAME
         super().__init__(model_name=resolved_model_name)
         self.tool_call_count = 0
 
