@@ -7,6 +7,13 @@ from .tools import tool_call, extract_xml_tool_calls
 TOOL_START_TOKEN = "<tool_call>"
 TOOL_END_TOKEN = "</tool_call>"
 
+# Appended to tool results so the next model turn continues the run loop
+# instead of re-asking for confirmation or narrating without acting.
+TOOL_RESULT_NUDGE = (
+    "\n\n[Tool result above. Next: fix, fetch, run again, or answer — "
+    "one tool call per turn, or give the final answer.]"
+)
+
 
 class LfmChat(Chat):
     def __init__(self, model_name: Optional[str] = None):
@@ -55,7 +62,10 @@ class LfmChat(Chat):
             ):
                 result = tool_call(content)
                 msg["tool_executed"] = True
-                updated_messages.append({"role": "tool", "content": result})
+                self.tool_call_count += 1
+                updated_messages.append(
+                    {"role": "tool", "content": f"{result}{TOOL_RESULT_NUDGE}"}
+                )
                 return updated_messages
             i += 1
         return updated_messages

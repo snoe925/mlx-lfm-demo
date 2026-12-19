@@ -1,0 +1,3 @@
+[submodule "vendor/qemu-vm"]
+	path = vendor/qemu-vm
+	url = https://github.com/snoe925/qemu-skill

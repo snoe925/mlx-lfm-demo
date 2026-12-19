@@ -1,7 +1,9 @@
 # mlx-lfm-demo
 LiquidAI LFM in MLX
 
-Run the LiquidAI LFM model giving it some linux super powers in QEMU.
+Run the LiquidAI LFM model with optional Linux execution in a QEMU aarch64
+guest via the vendored [qemu-skill](https://github.com/snoe925/qemu-skill)
+(`vendor/qemu-vm`).
 
 ## Model
 
@@ -25,52 +27,60 @@ THIS PROGRAM MAKES UNSAFE AI TOOL CALLS
 
 This program can make unsafe tool calls.
 You probably want to run it in a container.
-Included in the project is a QEMU based container in "sandbox.py".
-But this is not a secure container.
-The AI can still ruin your machine or worse.
+Sandbox ON uses qemu-skill’s toybox ramdisk guest for isolation of accidents —
+**not** a security boundary against a hostile model. The AI can still ruin your
+machine when sandbox is OFF (host subprocess).
 
 # TODO
 Rework the chat proper cli program for the last refactoring.
 Add more step wise tests in pytest.
 
-# Tools
-The tools are: `read_file`, `write_file`, `list_files`, `wget`, `clean_tmp` and
-`linux`.
-
-## Smoke Tests
-
-Smoke tests are quick checks to verify basic tool functionality. For example, to test the `wget` tool you can download a publicly available zip file:
+# Clone / submodule
 
 ```bash
-python - <<'PY'
-from share.tools import wget
-wget('https://github.com/pytorch/pytorch/archive/refs/heads/main.zip', 'test.zip')
-PY
+git clone --recurse-submodules https://github.com/snoe925/mlx-lfm-demo
+# or after a plain clone:
+git submodule update --init --recursive
+```
 
-This will download the zip and print a success message.
+# Tools
+The tools are: `read_file`, `write_file`, `list_files`, `wget`, `qemu_fetch`,
+`clean_tmp`, and `linux`.
 
-All tool I/O is confined to `./share/`.  Scripts and downloads live under
-`./share/tmp/`, and subdirectories anywhere under `./share/` are allowed.
+All tool I/O is confined to `./share/`. Scripts and downloads live under
+`./share/tmp/`; host fetch caches use `./share/{apk,dl,wheels,modules}` and
+persistent guest installs use `./share/rootfs/`. Subdirectories anywhere under
+`./share/` are allowed.
 
 Every path passed to a tool MUST start with `./share/` — for example
-`./share/a`, `./share/tmp/`, `./share/tmp/run_date.sh`.  Bare names, `tmp/...`,
+`./share/a`, `./share/tmp/`, `./share/tmp/run_date.sh`. Bare names, `tmp/...`,
 `share/...` (without `./`), absolute paths, and `..` traversal are all
-rejected.  `list_files` returns entries prefixed with `./share/...`;
-directories end with a trailing `/` so the model can tell files from
-directories at a glance.
+rejected. `list_files` returns entries prefixed with `./share/...`;
+directories end with a trailing `/`.
 
 LFM3 emits XML tool calls (a superset of `qwen3_coder`). Parameter bodies are
 literal text inside `<parameter=…>` tags (newlines are real newlines, not
 `\n` escapes). The parser also still accepts the older LFM2.5 pythonic
 `name(key="value")` form as a fallback. See `LFMAGENT.md`.
 
-The `linux` tool runs a script located under `./share/`. It can execute
-either on the host or inside the QEMU sandbox in `src/sandbox.py`; see
-[Sandbox mode](#sandbox-mode) below.
+The `linux` tool runs a script under `./share/`. With sandbox ON it executes
+inside qemu-skill’s guest; with sandbox OFF it uses a host `subprocess`
+(unit-test default). See [Sandbox mode](#sandbox-mode).
 
-The `clean_tmp` tool removes files from `./share/tmp/` — a single file via
-`file_name`, or every file under `./share/tmp/` (recursively) when called with
-no arguments.
+`clean_tmp` removes files under `./share/tmp/` only — never the apk/rootfs/wheels/modules/dl caches.
+
+## Smoke test (wget tool)
+
+```bash
+python - <<'PY'
+from mlx_lfm_demo.tools import handle_wget, ensure_share_dirs
+ensure_share_dirs()
+print(handle_wget({
+    "url": "https://example.com",
+    "file_name": "example.html",
+}))
+PY
+```
 
 # Chat interactions
 The chat reads stdin for multiline inputs.
@@ -89,15 +99,13 @@ Send the messages to the model with the go command.
 # Sandbox mode
 The `linux` tool can run its generated shell scripts two different ways:
 
-- **Sandbox ON** (default for `mlx-lfm-demo`): each script is staged into
-  `./share/tmp/` and executed inside the QEMU guest built by
-  `src/sandbox.py`. Output is captured back on the host and returned to
-  the model. This is slower (QEMU boot) but isolates the `linux` tool
-  from your machine.
+- **Sandbox ON** (default for `mlx-lfm-demo`): each script is run via
+  vendored qemu-skill (`vendor/qemu-vm/scripts/sandbox.py --run-script`).
+  The guest is Alpine virt + toybox ramdisk (~1 s boot), **no guest network**,
+  default **256 MB** RAM. Output is JSON `{stdout, stderr, exit_code, console_log}`.
 - **Sandbox OFF**: each script runs directly on the host via
-  `subprocess.run`. This is fast, which is why unit tests and the
-  library default (`tools.USE_SANDBOX = False`) keep sandbox OFF. It is
-  also what lets the AI ruin your machine, so use it deliberately.
+  `subprocess.run`. Fast — why unit tests keep sandbox OFF
+  (`tools.USE_SANDBOX = False`). Also what lets the AI ruin your machine.
 
 How to control it:
 
@@ -109,52 +117,53 @@ How to control it:
 - Programmatic callers of `mlx_lfm_demo.tools` can use
   `tools.set_sandbox_enabled(True|False)` and `tools.is_sandbox_enabled()`.
 
-Sandbox mode requires a working `qemu-system-aarch64`, `./Image.gz`, and
-`./sandbox.qcow2` prepared as described in
-[QEMU kernel and root disk](#qemu-kernel-and-root-disk) below, plus a
-prior one-run `--install` (see
-[BusyBox for sandbox.py](#busybox-for-sandboxpy)).
+## First-run QEMU setup (Apple Silicon)
+
+VM state lives under **`QEMU_VM_HOME`** (default **`./.qemu-vm`**, gitignored).
+`./share` is the host tool tree; `.qemu-vm/share` is symlinked to it so the
+guest and file tools see the same files.
+
+```bash
+export QEMU_VM_HOME=./.qemu-vm
+python3 vendor/qemu-vm/scripts/sandbox.py --home "$QEMU_VM_HOME" --preflight
+python3 vendor/qemu-vm/scripts/sandbox.py --home "$QEMU_VM_HOME" --download-kernel
+python3 vendor/qemu-vm/scripts/sandbox.py --home "$QEMU_VM_HOME" --download-toybox
+```
+
+Requires `qemu-system-aarch64` on PATH (Homebrew `qemu` on Mac). Kernel +
+toybox are ~50 MB minimum; full apk/python/gcc caches under the VM home can
+approach ~1 GB — keep `./.qemu-vm` off iCloud Desktop.
+
+On **8 GB** unified memory: keep guest RAM at the **256 MB** default while the
+LFM3 model is loaded. Use `--memory 512` only for heavy installs (gcc), and
+prefer quitting the chat first.
+
+Host fetches for the offline guest:
+
+```bash
+python3 vendor/qemu-vm/scripts/sandbox.py --home "$QEMU_VM_HOME" --fetch-apk python3
+# or via the model tool: qemu_fetch kind=apk items="python3"
+```
+
+Then in a guest script: `sbx-apk add python3` and `sbx-chroot …`.
+
+Legacy UTM/`sandbox.qcow2`/`Image.gz` BusyBox install paths in `src/sandbox.py`
+are **deprecated**; the hot path is qemu-skill only.
 
 # LFMAGENT.md
 Setup the chat context with this file.
 This helps tell the model about the tools.
 Customize this file to make the model achieve a specific goal.
 
-# QEMU kernel and root disk
-I am using the Archlinux Linux from UTM. https://mac.getutm.app
+# Tests
 
-You will need to copy the qcow2 image into the git checkout as sandbox.qcow2.
-The easy way to find it.  Run ArchLinux in UTM; use the ps command to see qemu.
+```bash
+# Unit tests (host linux path; qemu mocked where needed)
+pytest tests/test_tools.py tests/test_qemu_sandbox.py -q
 
-You will need the Image.Z kernel from the Arch linux.
-The easiest way to get that is to cp /boot/Image.gz /mnt/share/Image.gz in the running ArchLinux.
+# Live model tests (Apple Silicon + MLX)
+pytest tests/test_lfm_chat.py -q
 
-# BusyBox for sandbox.py
-You are going to need busybox to install the systemd service for the linux tool support.
-
-For `src/sandbox.py --busybox`, download an ARMv7 BusyBox binary and place it at the repo root as `busybox-armv7l`:
-
-https://busybox.net/downloads/binaries/1.21.1/busybox-armv7l
-
-# Debugging the one-run service
-
-Pass `--shell` (or set `ONERUN_DEBUG=1` on the host) to drop the guest into
-an interactive `/bin/sh` on the serial console instead of running
-`./share/tmp/*.sh`:
-
+# Optional live QEMU smoke (needs qemu-system-aarch64 + downloaded Image/toybox)
+pytest -m qemu tests/test_qemu_sandbox.py -q
 ```
-python src/sandbox.py --shell
-# equivalent:
-ONERUN_DEBUG=1 python src/sandbox.py
-```
-
-This appends `ONERUN_DEBUG=1` to the kernel command line.  The in-guest
-`onerun-runner` detects that flag (via `/proc/cmdline`), skips the one-run
-script selection, and execs `setsid -c /bin/sh -i </dev/ttyAMA0 >/dev/ttyAMA0`
-so you get a job-controllable shell on the serial console.  No script is
-required under `./share/tmp/` in this mode, and the guest does *not*
-auto-power-off — `shutdown -P now` from the shell (or QMP) to stop it.
-
-If you have already run `--install` before adding this feature, re-run
-`python src/sandbox.py --install` once to refresh the updated
-`onerun-runner` and `onerun.service` files on the disk image.

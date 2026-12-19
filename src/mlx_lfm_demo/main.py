@@ -72,6 +72,105 @@ def _rotate_jsonl_log(jsonl_path):
     return rotated
 
 
+def _assistant_tool_signature(content: str) -> str:
+    """Stable fingerprint of the first tool call in an assistant message."""
+    if not content:
+        return ""
+    # Prefer XML function name + first parameter body snippet.
+    xml_calls = tools.extract_xml_tool_calls(content)
+    if xml_calls:
+        call = xml_calls[0]
+        args = call.get("arguments") or {}
+        return json.dumps(
+            {"name": call.get("name"), "arguments": args},
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+    return content.strip()
+
+
+def _strip_tool_nudge(tool_content: str) -> str:
+    """Remove the optional post-tool run-loop nudge before JSON parsing."""
+    from .lfm_chat import TOOL_RESULT_NUDGE
+
+    if not tool_content:
+        return tool_content
+    if tool_content.endswith(TOOL_RESULT_NUDGE):
+        return tool_content[: -len(TOOL_RESULT_NUDGE)]
+    marker = "\n\n[Tool result above."
+    idx = tool_content.find(marker)
+    if idx >= 0:
+        return tool_content[:idx]
+    return tool_content
+
+
+def _tool_result_looks_failed(tool_content: str) -> bool:
+    """Heuristic: treat harness -1 / explicit error JSON as a failed call."""
+    if not tool_content:
+        return True
+    body = _strip_tool_nudge(tool_content)
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, TypeError):
+        return "error" in body.lower()
+    if isinstance(payload, dict):
+        if "error" in payload:
+            return True
+        exit_code = payload.get("exit_code")
+        if exit_code is not None and int(exit_code) < 0:
+            return True
+    return False
+
+
+def _run_tool_loop(chat, conversation, max_turns, jsonl_path):
+    """Drive chat → tool → chat until done, with anti-spin on identical failures."""
+    last_failed_signature = None
+    for _ in range(max_turns):
+        previous_conversation = list(conversation)
+        print("model", flush=True)
+        conversation = chat.chat(conversation)
+        _print_new_messages(previous_conversation, conversation)
+        if jsonl_path:
+            _append_new_messages_jsonl(
+                jsonl_path, previous_conversation, conversation
+            )
+
+        assistant_content = ""
+        if conversation and conversation[-1].get("role") == "assistant":
+            assistant_content = conversation[-1].get("content") or ""
+        signature = _assistant_tool_signature(assistant_content)
+
+        previous_conversation = list(conversation)
+        conversation = chat.execute_tool_calls(conversation)
+        _print_new_messages(previous_conversation, conversation)
+        if jsonl_path:
+            _append_new_messages_jsonl(
+                jsonl_path, previous_conversation, conversation
+            )
+
+        if len(previous_conversation) == len(conversation):
+            print("user", flush=True)
+            break
+
+        tool_content = ""
+        if conversation and conversation[-1].get("role") == "tool":
+            tool_content = conversation[-1].get("content") or ""
+
+        if signature and _tool_result_looks_failed(tool_content):
+            if last_failed_signature is not None and signature == last_failed_signature:
+                print(
+                    "Stopping: repeated identical failed tool call "
+                    "(anti-spin). Adjust the script or fetch, then /go again.",
+                    flush=True,
+                )
+                break
+            last_failed_signature = signature
+        else:
+            last_failed_signature = None
+
+    return conversation
+
+
 def main():
     # The interactive CLI defaults to sandbox mode because the `linux` tool
     # can execute arbitrary shell commands; running inside QEMU is the
@@ -124,23 +223,31 @@ def main():
     # Resolve JSONL logging path
     jsonl_path = None if args.no_jsonl else args.jsonl_path
 
-    # If we are starting in sandbox mode, verify the environment before we
-    # spend time loading the model. Missing qemu / missing kernel / missing
-    # disk image would only be discovered on the first `linux` tool call,
-    # which is a frustrating failure mode.
+    # If we are starting in sandbox mode, verify QEMU before loading the model.
+    # Missing kernel/toybox are hints (download once into QEMU_VM_HOME); only a
+    # missing qemu-system-aarch64 is fatal for CLI startup.
     if tools.is_sandbox_enabled():
-        from sandbox import check_sandbox_preflight
+        from .qemu_vm import check_sandbox_preflight, default_qemu_vm_home
 
+        tools.ensure_share_dirs()
         preflight = check_sandbox_preflight()
         if preflight["ok"]:
             version_line = preflight["qemu_version"] or "version unknown"
             print(f"Sandbox preflight OK: {preflight['qemu_path']} ({version_line})")
+            print(f"QEMU_VM_HOME={default_qemu_vm_home()}")
+            for hint in preflight.get("hints") or []:
+                print(f"  note: {hint}")
         else:
             print("Sandbox mode is ON but the environment is not ready:")
-            for err in preflight["errors"]:
+            for err in preflight.get("errors") or []:
                 print(f"  - {err}")
             print(
-                "Re-run with --no-sandbox to skip QEMU, or fix the issues above.",
+                "Re-run with --no-sandbox to skip QEMU, or install qemu-system-aarch64.\n"
+                "First-time guest assets (once per machine):\n"
+                "  export QEMU_VM_HOME=./.qemu-vm\n"
+                "  python3 vendor/qemu-vm/scripts/sandbox.py --home \"$QEMU_VM_HOME\" --preflight\n"
+                "  python3 vendor/qemu-vm/scripts/sandbox.py --home \"$QEMU_VM_HOME\" --download-kernel\n"
+                "  python3 vendor/qemu-vm/scripts/sandbox.py --home \"$QEMU_VM_HOME\" --download-toybox",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -183,31 +290,9 @@ def main():
         # Conversation history with the prompt as the first user message
         conversation = [{"role": "user", "content": prompt_content}]
 
-        # Process the chat loop
+        # Process the chat loop (anti-spin: stop on repeated identical failed tools)
         max_turns = 20
-        for _ in range(max_turns):
-            previous_conversation = list(conversation)
-            # Surface a clear "model running" marker before each
-            # model invocation so the user knows why the CLI is
-            # unresponsive (mlx_vlm's stream_generate can take a
-            # noticeable amount of time to start producing output).
-            print("model", flush=True)
-            conversation = chat.chat(conversation)
-            _print_new_messages(previous_conversation, conversation)
-            if jsonl_path:
-                _append_new_messages_jsonl(jsonl_path, previous_conversation, conversation)
-
-            previous_conversation = list(conversation)
-            conversation = chat.execute_tool_calls(conversation)
-            _print_new_messages(previous_conversation, conversation)
-            if jsonl_path:
-                _append_new_messages_jsonl(jsonl_path, previous_conversation, conversation)
-
-            if len(previous_conversation) == len(conversation):
-                print("user", flush=True)
-                break
-
-        # Exit after processing
+        conversation = _run_tool_loop(chat, conversation, max_turns, jsonl_path)
         sys.exit(0)
 
     # Initialize conversation history for interactive mode
@@ -246,28 +331,7 @@ def main():
                 previous_blank = False
 
             if line == "/go":
-                max_turns = 20
-                for _ in range(max_turns):
-                    previous_conversation = list(conversation)
-                    # Surface a clear "model running" marker before each
-                    # model invocation so the user knows why the CLI is
-                    # unresponsive (mlx_vlm's stream_generate can take a
-                    # noticeable amount of time to start producing output).
-                    print("model", flush=True)
-                    conversation = chat.chat(conversation)
-                    _print_new_messages(previous_conversation, conversation)
-                    if jsonl_path:
-                        _append_new_messages_jsonl(jsonl_path, previous_conversation, conversation)
-
-                    previous_conversation = list(conversation)
-                    conversation = chat.execute_tool_calls(conversation)
-                    _print_new_messages(previous_conversation, conversation)
-                    if jsonl_path:
-                        _append_new_messages_jsonl(jsonl_path, previous_conversation, conversation)
-
-                    if len(previous_conversation) == len(conversation):
-                        print("user", flush=True)
-                        break
+                conversation = _run_tool_loop(chat, conversation, 20, jsonl_path)
             elif line == "/clear":
                 # Clear the conversation history
                 conversation = []

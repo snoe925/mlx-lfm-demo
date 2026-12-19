@@ -610,5 +610,39 @@ def test_handle_clean_tmp_all_recursive():
             os.rmdir(sub)
 
 
+def test_handle_clean_tmp_preserves_fetch_caches():
+    ensure_share_dirs()
+    caches = {}
+    for name in ("apk", "rootfs", "wheels", "modules", "dl"):
+        path = os.path.join(SHARE_ROOT, name, f"_keep_{name}.bin")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(b"x")
+        caches[name] = path
+    scratch = os.path.join(SHARE_TMP, "_scratch_only.txt")
+    with open(scratch, "w") as f:
+        f.write("tmp")
+    try:
+        res = handle_clean_tmp({})
+        assert res["status"] == "SUCCESS"
+        assert not os.path.exists(scratch)
+        for path in caches.values():
+            assert os.path.exists(path), path
+    finally:
+        if os.path.exists(scratch):
+            os.remove(scratch)
+        for path in caches.values():
+            if os.path.exists(path):
+                os.remove(path)
+
+
+def test_tools_schema_includes_qemu_fetch():
+    names = {t["name"] for t in tools_module.TOOLS}
+    assert "qemu_fetch" in names
+    assert "linux" in names
+    linux = next(t for t in tools_module.TOOLS if t["name"] == "linux")
+    assert "toybox" in linux["description"].lower() or "sandbox" in linux["description"].lower()
+
+
 # Silence unused-import warning for SANDBOX_ROOT when not referenced.
 assert SANDBOX_ROOT

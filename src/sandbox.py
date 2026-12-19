@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
 """
+DEPRECATED: the mlx-lfm-demo hot path now uses vendored qemu-skill at
+``vendor/qemu-vm/scripts/sandbox.py`` via ``mlx_lfm_demo.qemu_vm``.
+This legacy UTM/qcow2/BusyBox module is kept for reference only and is
+no longer imported by the CLI or ``linux`` tool when sandbox mode is ON.
+
+---
+
 Run scripts in QEMU pedantically.
 We start QEMU on each run with no network services.
 The ./share directory is exposed to the guest at /mnt/share via 9p.

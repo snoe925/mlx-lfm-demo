@@ -36,3 +36,6 @@ dev = [
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 addopts = "--disable-warnings"
+markers = [
+    "qemu: live QEMU guest smoke (needs qemu-system-aarch64 + Image + toybox)",
+]
