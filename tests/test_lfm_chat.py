@@ -35,16 +35,16 @@ def test_lfm_chat_nearest_star():
 # The contract requires paths to start with "./share/"; ./share/tmp/ is the
 # conventional scratch directory but the model is allowed to place scripts
 # anywhere under ./share/.
-WRITE_FILE_PREFIX = '<|tool_call_start|>[write_file(file_path="./share/'
+WRITE_FILE_MARKERS = ("<tool_call>", "<function=write_file>", "./share/")
 
 
 def _find_write_file_tool_call(chat, messages):
-    """Drive the chat until a write_file tool call targeting ./share/tmp appears."""
+    """Drive the chat until a write_file tool call targeting ./share appears."""
     current = list(messages)
     for _ in range(3):
         current = chat.chat(current)
         last = current[-1]["content"]
-        if WRITE_FILE_PREFIX in last:
+        if all(marker in last for marker in WRITE_FILE_MARKERS):
             return current, last
         if "confirm" in last.lower() or '"yes"' in last.lower():
             current.append({"role": "user", "content": "yes"})
@@ -54,11 +54,13 @@ def _find_write_file_tool_call(chat, messages):
 
 
 def _assert_date_script_tool_call(last):
-    assert WRITE_FILE_PREFIX in last, last
+    assert "<tool_call>" in last, last
+    assert "<function=write_file>" in last, last
+    assert "./share/" in last, last
     # Content should include a shebang and a date invocation; allow extra
     # whitespace / shell variants produced by the model.
     assert "#!/" in last and "date" in last
-    assert "<|tool_call_end|>" in last
+    assert "</tool_call>" in last
 
 
 def test_lfm_chat_write_a_date_script():
@@ -96,10 +98,11 @@ def test_lfm_chat_write_a_date_script_and_run():
     after_run, last = _chat_until_tool_call(
         chat,
         updated_messages,
-        "linux(script_file_name",
+        "<function=linux>",
     )
-    assert 'action="run"' in last
-    assert "linux(script_file_name" in last
+    assert "<function=linux>" in last
+    assert "run" in last
+    assert "script_file_name" in last
     tool_call_result = chat.execute_tool_call(last)
     # The model picks the date format, and the simple tool-call parser
     # truncates content when it encounters unescaped quotes, so we can't

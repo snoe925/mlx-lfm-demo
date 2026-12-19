@@ -3,6 +3,23 @@ LiquidAI LFM in MLX
 
 Run the LiquidAI LFM model giving it some linux super powers in QEMU.
 
+## Model
+
+Default checkpoint: [`LiquidAI/LFM3-1.7B-MLX-4bit`](https://huggingface.co/LiquidAI/LFM3-1.7B-MLX-4bit)
+(official Liquid AI MLX 4-bit build of [LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B)).
+
+| | |
+| --- | --- |
+| Parameters | ~1.73B |
+| MLX 4-bit weights | **~0.97 GB** |
+| Memory target | Fits ~8 GB Apple Silicon unified memory with room for KV / thinking |
+| Loader | `mlx_vlm.load` + `mlx_vlm.stream_generate` (`mlx-vlm==0.8.0`) |
+| Tool calls | LFM3 XML / `qwen3_coder` (`<tool_call>` / `<function=` / `<parameter=`) |
+
+Liquid’s on-device MLX docs route **LFM3 through MLX-VLM**; `mlx-lm` does not load
+LFM3-1.7B yet. Override at construction time with
+`LfmChat(model_name="...")` if you want another Liquid / MLX checkpoint.
+
 # Unsafe tool calls
 THIS PROGRAM MAKES UNSAFE AI TOOL CALLS
 
@@ -42,11 +59,10 @@ rejected.  `list_files` returns entries prefixed with `./share/...`;
 directories end with a trailing `/` so the model can tell files from
 directories at a glance.
 
-Tool-call string values (for example the `content` argument of `write_file`)
-are parsed as C-style double-quoted strings. The parser decodes the usual
-backslash escapes — `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\'` — into real
-characters. Unknown escapes (e.g. `\x`) are preserved verbatim. This is
-documented for the model in `LFMAGENT.md`.
+LFM3 emits XML tool calls (a superset of `qwen3_coder`). Parameter bodies are
+literal text inside `<parameter=…>` tags (newlines are real newlines, not
+`\n` escapes). The parser also still accepts the older LFM2.5 pythonic
+`name(key="value")` form as a fallback. See `LFMAGENT.md`.
 
 The `linux` tool runs a script located under `./share/`. It can execute
 either on the host or inside the QEMU sandbox in `src/sandbox.py`; see

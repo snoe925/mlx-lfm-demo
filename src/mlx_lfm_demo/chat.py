@@ -1,11 +1,18 @@
 from abc import ABC, abstractmethod
 from typing import List, Dict, Any, Optional
 import json
-from mlx_lm import load, stream_generate
-from .tools import tool_call, TOOLS
 
-TOOL_START_TOKEN = "<|tool_call_start|>"
-TOOL_END_TOKEN = "<|tool_call_end|>"
+from .model import (
+    DEFAULT_MODEL_NAME,
+    DEFAULT_TEMPERATURE,
+    DEFAULT_TOP_K,
+    DEFAULT_REPETITION_PENALTY,
+    DEFAULT_MAX_TOKENS,
+)
+from .tools import TOOLS
+
+TOOL_START_TOKEN = "<tool_call>"
+TOOL_END_TOKEN = "</tool_call>"
 
 
 class BaseChat(ABC):
@@ -21,18 +28,24 @@ class BaseChat(ABC):
 
 class Chat(BaseChat):
     def __init__(self, model_name: Optional[str] = None):
-        #self.model_name = model_name or "LiquidAI/LFM2.5-1.2B-Instruct"
-        self.model_name = model_name or "LiquidAI/LFM2.5-8B-A1B"
+        # Import mlx-vlm lazily so unit tests that never construct Chat can run
+        # on hosts without a working MLX/Metal install (e.g. Linux CI).
+        from mlx_vlm import load
+
+        self.model_name = model_name or DEFAULT_MODEL_NAME
         self.model = None
+        self.processor = None
         self.tokenizer = None
         self.tools = TOOLS
         self.system_content = ""
 
-        if model_name is not None:
-            res = load(self.model_name)
-            self.model = res[0]
-            self.tokenizer = res[1]
-            self.system_content = self._build_system_content()
+        # Always load the resolved checkpoint. Callers that need an unloaded
+        # instance (unit tests) should use ``Chat.__new__`` / ``LfmChat.__new__``.
+        model, processor = load(self.model_name)
+        self.model = model
+        self.processor = processor
+        self.tokenizer = getattr(processor, "tokenizer", processor)
+        self.system_content = self._build_system_content()
 
     def _build_system_content(self) -> str:
         system_content = "List of tools: " + json.dumps(self.tools)
@@ -44,6 +57,49 @@ class Chat(BaseChat):
             pass
         return system_content
 
+    def _format_prompt(self, chat_messages: List[Dict[str, Any]]) -> str:
+        """Apply the model chat template, preferring mlx-vlm's helper."""
+        from mlx_vlm.prompt_utils import apply_chat_template
+
+        tools_for_template = [
+            {"type": "function", "function": tool} for tool in self.tools
+        ]
+        try:
+            return apply_chat_template(
+                self.processor,
+                self.model.config,
+                chat_messages,
+                add_generation_prompt=True,
+                tools=tools_for_template,
+            )
+        except TypeError:
+            # Older processors may not accept tools=; fall back without it.
+            return apply_chat_template(
+                self.processor,
+                self.model.config,
+                chat_messages,
+                add_generation_prompt=True,
+            )
+
+    def _stream_assistant_text(self, prompt: str) -> str:
+        from mlx_vlm import stream_generate
+
+        assistant_response = ""
+        for response in stream_generate(
+            self.model,
+            self.processor,
+            prompt,
+            max_tokens=DEFAULT_MAX_TOKENS,
+            temperature=DEFAULT_TEMPERATURE,
+            top_k=DEFAULT_TOP_K,
+            repetition_penalty=DEFAULT_REPETITION_PENALTY,
+            enable_thinking=True,
+        ):
+            if not response.text:
+                continue
+            assistant_response += response.text
+        return assistant_response
+
     def chat(
         self, messages: List[Dict[str, Any]], canned_response: Optional[str] = None
     ) -> List[Dict[str, Any]]:
@@ -54,50 +110,10 @@ class Chat(BaseChat):
             chat_messages = [{"role": "system", "content": self.system_content}]
             chat_messages.extend(messages)
         else:
-            chat_messages = messages
+            chat_messages = list(messages)
 
-        continue_chat = True
-        while continue_chat:
-            prompt = self.tokenizer.apply_chat_template(
-                chat_messages, tokenize=False, add_generation_prompt=True
-            )
-            is_tool = False
-            tool_call_str = ""
-            assistant_response = ""
-
-            for response in stream_generate(
-                self.model, self.tokenizer, prompt, max_tokens=2048
-            ):
-                if not response.text:
-                    break
-
-                if is_tool:
-                    if response.text == TOOL_END_TOKEN:
-                        is_tool = False
-                    else:
-                        tool_call_str += response.text
-                else:
-                    if response.text == TOOL_START_TOKEN:
-                        is_tool = True
-                    else:
-                        assistant_response += response.text
-
-            if is_tool:
-                continue_chat = False
-            elif tool_call_str:
-                if assistant_response:
-                    chat_messages.append(
-                        {"role": "assistant", "content": assistant_response}
-                    )
-
-                result = tool_call(tool_call_str)
-                chat_messages.append({"role": "tool", "content": result})
-                continue_chat = True
-            else:
-                if assistant_response:
-                    chat_messages.append(
-                        {"role": "assistant", "content": assistant_response}
-                    )
-                continue_chat = False
-
+        prompt = self._format_prompt(chat_messages)
+        assistant_response = self._stream_assistant_text(prompt)
+        if assistant_response:
+            chat_messages.append({"role": "assistant", "content": assistant_response})
         return chat_messages

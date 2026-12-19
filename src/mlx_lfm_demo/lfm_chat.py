@@ -1,17 +1,16 @@
 from typing import List, Dict, Any, Optional
 
-from mlx_lm import stream_generate
-
 from .chat import Chat
-from .tools import tool_call
+from .model import DEFAULT_MODEL_NAME
+from .tools import tool_call, extract_xml_tool_calls
 
-TOOL_START_TOKEN = "<|tool_call_start|>"
-TOOL_END_TOKEN = "<|tool_call_end|>"
+TOOL_START_TOKEN = "<tool_call>"
+TOOL_END_TOKEN = "</tool_call>"
 
 
 class LfmChat(Chat):
     def __init__(self, model_name: Optional[str] = None):
-        resolved_model_name = model_name or "LiquidAI/LFM2.5-1.2B-Instruct"
+        resolved_model_name = model_name or DEFAULT_MODEL_NAME
         super().__init__(model_name=resolved_model_name)
         self.tool_call_count = 0
 
@@ -30,22 +29,9 @@ class LfmChat(Chat):
         for m in messages:
             chat_messages.append(dict(m))
 
-        prompt = self.tokenizer.apply_chat_template(
-            chat_messages, tokenize=False, add_generation_prompt=True
-        )
-
-        assistant_response = ""
-
-        for response in stream_generate(
-            self.model, self.tokenizer, prompt, max_tokens=2048
-        ):
-            if not response.text:
-                break
-
-            assistant_response += response.text
-
+        prompt = self._format_prompt(chat_messages)
+        assistant_response = self._stream_assistant_text(prompt)
         chat_messages.append({"role": "assistant", "content": assistant_response})
-
         return chat_messages
 
     def execute_tool_calls(
@@ -55,14 +41,19 @@ class LfmChat(Chat):
         i = 0
         while i < len(updated_messages):
             msg = updated_messages[i]
+            content = msg.get("content") or ""
+            has_xml = bool(extract_xml_tool_calls(content))
+            has_legacy = (
+                "<|tool_call_start|>" in content
+                and "(" in content
+                and ")" in content
+            )
             if (
                 msg["role"] == "assistant"
-                and "(" in msg["content"]
-                and ")" in msg["content"]
                 and not msg.get("tool_executed")
+                and (has_xml or has_legacy)
             ):
-                tool_call_str = msg["content"]
-                result = tool_call(tool_call_str)
+                result = tool_call(content)
                 msg["tool_executed"] = True
                 updated_messages.append({"role": "tool", "content": result})
                 return updated_messages
@@ -82,6 +73,20 @@ class LfmChat(Chat):
 
     def execute_tool_call(self, content: str) -> Dict[str, Any]:
         """
-        <|tool_call_start|>[write_file(file_path="./tmp/date_script.sh", content="#!/bin/bash\\ndate")]<|tool_call_end|>
+        Execute a raw assistant tool-call payload.
+
+        LFM3 XML example::
+
+            <tool_call>
+            <function=write_file>
+            <parameter=file_path>
+            ./share/tmp/date_script.sh
+            </parameter>
+            <parameter=content>
+            #!/bin/bash
+            date
+            </parameter>
+            </function>
+            </tool_call>
         """
         return {"role": "tool", "content": tool_call(content)}
