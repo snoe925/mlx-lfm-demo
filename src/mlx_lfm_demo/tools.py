@@ -10,11 +10,16 @@ from urllib.request import urlopen
 # Define the sandbox root and the single user-visible share root.
 # All tool I/O (read/write/list/exec/download/clean) is confined under ./share.
 # ./share/tmp is the conventional scratch/script location; subdirectories are
-# allowed anywhere under ./share.
+# allowed anywhere under ./share. When sandbox mode is ON, qemu-skill mounts
+# the same tree via <QEMU_VM_HOME>/share (symlinked to ./share).
 SANDBOX_ROOT = os.path.abspath(os.getcwd())
 SHARE_DIRNAME = "share"
 SHARE_ROOT = os.path.join(SANDBOX_ROOT, SHARE_DIRNAME)
 SHARE_TMP = os.path.join(SHARE_ROOT, "tmp")
+
+# Host-fetch / guest-install caches under ./share. clean_tmp must never wipe
+# these (it only walks ./share/tmp).
+PROTECTED_SHARE_SUBDIRS = ("apk", "rootfs", "wheels", "modules", "dl")
 
 # Whether the `linux` tool should execute scripts inside the QEMU sandbox.
 # Default is False because QEMU boot is slow and painful in unit tests and
@@ -39,8 +44,19 @@ def is_sandbox_enabled():
 
 
 def ensure_share_dirs():
-    """Create ./share and ./share/tmp if they do not exist."""
+    """Create ./share (+ tmp and fetch caches) and unify with QEMU_VM_HOME."""
     os.makedirs(SHARE_TMP, exist_ok=True)
+    for name in PROTECTED_SHARE_SUBDIRS:
+        os.makedirs(os.path.join(SHARE_ROOT, name), exist_ok=True)
+    # Best-effort: keep <QEMU_VM_HOME>/share -> ./share so the guest sees
+    # the same tree. Import is deferred so unit tests without the submodule
+    # still import tools.py.
+    try:
+        from .qemu_vm import ensure_vm_home_and_share
+
+        ensure_vm_home_and_share(SHARE_ROOT)
+    except Exception:
+        pass
 
 
 SHARE_PREFIX = "./share"
@@ -254,17 +270,17 @@ def handle_linux_execution(params):
     p.chmod(p.stat().st_mode | stat.S_IEXEC)
 
     if USE_SANDBOX:
-        # Defer the import so importing tools.py does not pull in the QEMU
-        # plumbing (and its transitive Popen/socket imports) unless the user
-        # has explicitly enabled sandbox mode.
+        # Route through vendored qemu-skill (Alpine virt + toybox ramdisk).
+        # Host subprocess path below stays for unit tests / --no-sandbox.
         try:
-            from sandbox import run_script_in_sandbox
+            from .qemu_vm import run_script_in_sandbox
         except ImportError as exc:
             return {
                 "stdout": "",
-                "stderr": f"sandbox module unavailable: {exc}",
+                "stderr": f"qemu_vm adapter unavailable: {exc}",
                 "exit_code": -2,
             }
+        ensure_share_dirs()
         return run_script_in_sandbox(str(p))
 
     try:
@@ -285,6 +301,38 @@ def handle_linux_execution(params):
         return {"stdout": "", "stderr": "Command timed out", "exit_code": -1}
     except Exception as e:
         return {"stdout": "", "stderr": f"Execution failed: {str(e)}", "exit_code": -2}
+
+
+def handle_qemu_fetch(params):
+    """Host-side fetch into ./share caches via qemu-skill (guest has no network)."""
+    kind = params.get("kind", "")
+    raw_items = params.get("items", "")
+    refresh = str(params.get("refresh_index", "")).lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+    if isinstance(raw_items, list):
+        items = [str(x).strip() for x in raw_items if str(x).strip()]
+    elif isinstance(raw_items, str):
+        items = [part for part in raw_items.replace(",", " ").split() if part]
+    else:
+        items = []
+
+    if not kind:
+        return {"error": "missing kind (apk|url|pypi|modules)"}
+    if not items:
+        return {"error": "missing items (space-separated package/URL/module names)"}
+
+    ensure_share_dirs()
+    try:
+        from .qemu_vm import qemu_fetch
+    except ImportError as exc:
+        return {"error": f"qemu_vm adapter unavailable: {exc}"}
+
+    return qemu_fetch(kind=kind, items=items, refresh_index=refresh)
 
 
 def handle_list_files(params):
@@ -425,9 +473,29 @@ def handle_write_file(params):
         return {"error": str(e)}
 
 
+def _is_protected_share_path(real_path: str) -> bool:
+    """True if real_path is under a protected ./share cache (apk/rootfs/...)."""
+    real_share = os.path.realpath(SHARE_ROOT)
+    for name in PROTECTED_SHARE_SUBDIRS:
+        protected = os.path.realpath(os.path.join(SHARE_ROOT, name))
+        try:
+            if os.path.commonpath([real_path, protected]) == protected:
+                return True
+        except ValueError:
+            continue
+        # Also treat the cache root itself as protected.
+        if real_path == protected or real_path == real_share:
+            # share root alone is not a wipe target of clean_tmp anyway.
+            pass
+    return False
+
+
 def handle_clean_tmp(params):
     """
-    Remove files under ./share/tmp.
+    Remove files under ./share/tmp only.
+
+    Never touches ./share/apk, ./share/rootfs, ./share/wheels, ./share/modules,
+    or ./share/dl (host-fetch / guest-install caches).
     With no arguments, removes all regular files (recursively) under ./share/tmp
     while preserving the directory structure.
     With file_name, removes a single file at ./share/tmp/<file_name> (or a
@@ -457,6 +525,14 @@ def handle_clean_tmp(params):
             except ValueError:
                 return {"error": "file_name is outside ./share/tmp"}
 
+            if _is_protected_share_path(real_target):
+                return {
+                    "error": (
+                        "refusing to delete protected share cache "
+                        "(apk/rootfs/wheels/modules/dl)"
+                    )
+                }
+
             if not os.path.exists(real_target):
                 return {"error": f"{file_name} not found in ./share/tmp"}
             if os.path.isdir(real_target):
@@ -473,6 +549,8 @@ def handle_clean_tmp(params):
                         if os.path.commonpath([real_entry, tmp_root]) != tmp_root:
                             continue
                     except ValueError:
+                        continue
+                    if _is_protected_share_path(real_entry):
                         continue
                     try:
                         os.remove(entry)
@@ -547,6 +625,7 @@ TOOL_HANDLERS = {
     "write_file": handle_write_file,
     "wget": handle_wget,
     "clean_tmp": handle_clean_tmp,
+    "qemu_fetch": handle_qemu_fetch,
 }
 
 
@@ -721,8 +800,12 @@ TOOLS = [
     {
         "name": "linux",
         "description": (
-            "Runs a shell script located under ./share (typically ./share/tmp). "
-            "The script runs with its containing directory as cwd."
+            "Runs a shell script under ./share (typically ./share/tmp). "
+            "With sandbox ON the guest is toybox sh (no network, cwd is share tmp); "
+            "returns JSON {stdout, stderr, exit_code, console_log?}. "
+            "If a binary is missing, use qemu_fetch on the host then retry "
+            "(e.g. sbx-apk add after fetch-apk). Long logic: write a helper and "
+            "run via sbx-chroot sh after busybox is installed."
         ),
         "parameters": {
             "type": "object",
@@ -741,6 +824,39 @@ TOOLS = [
                 },
             },
             "required": ["script_file_name", "action"],
+        },
+    },
+    {
+        "name": "qemu_fetch",
+        "description": (
+            "Host-only download into ./share caches for the offline QEMU guest. "
+            "kind=apk -> ./share/apk (then guest: sbx-apk add ...); "
+            "kind=url -> ./share/dl; kind=pypi -> ./share/wheels; "
+            "kind=modules -> ./share/modules. Guest has no network."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "enum": ["apk", "url", "pypi", "modules"],
+                    "description": "Which fetch backend to use.",
+                },
+                "items": {
+                    "type": "string",
+                    "description": (
+                        "Space-separated package names, URLs, or module names "
+                        "(e.g. 'python3 gcc' or 'https://example.com/a.tgz')."
+                    ),
+                },
+                "refresh_index": {
+                    "type": "string",
+                    "description": (
+                        "Optional. For kind=apk, set to 'true' to re-download APKINDEX."
+                    ),
+                },
+            },
+            "required": ["kind", "items"],
         },
     },
     {
@@ -829,9 +945,11 @@ TOOLS = [
     {
         "name": "clean_tmp",
         "description": (
-            "Removes files from ./share/tmp. With no arguments, removes every "
-            "regular file under ./share/tmp (recursively). With file_name, "
-            "removes just that file (relative to ./share/tmp)."
+            "Removes files from ./share/tmp only. Never deletes ./share/apk, "
+            "./share/rootfs, ./share/wheels, ./share/modules, or ./share/dl. "
+            "With no arguments, removes every regular file under ./share/tmp "
+            "(recursively). With file_name, removes just that file (relative "
+            "to ./share/tmp). Destructive — confirm with the user first."
         ),
         "parameters": {
             "type": "object",

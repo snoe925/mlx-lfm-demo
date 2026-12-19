@@ -209,3 +209,11 @@ __marimo__/
 .vscode
 .roo
 .claude
+
+# qemu-skill VM home (kernel, toybox, share caches, run logs).
+# Override with QEMU_VM_HOME; default for this repo is ./.qemu-vm
+.qemu-vm/
+
+# Local share tree (scratch + host fetch caches). Created at runtime;
+# often symlinked from .qemu-vm/share. Keep untracked.
+/share/
