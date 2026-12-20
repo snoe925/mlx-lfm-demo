@@ -7,7 +7,8 @@ toolchain+compile+prove. Intended for Mac / Whisp verification.
 Usage (from repo root)::
 
     export QEMU_VM_HOME="$(pwd)/.qemu-vm"
-    PYTHONPATH=src python3 scripts/alpine_static_c_golden.py
+    uv run --python 3.13 --with-editable . \\
+      python scripts/alpine_static_c_golden.py --force-disk
 
 Exit 0 and prints ``ALPINE_STATIC_C_GOLDEN_OK`` on success.
 """
@@ -54,10 +55,15 @@ def _require_ok(label: str, result: dict) -> dict:
     return result
 
 
-def _static_proof(stdout: str, artifact: Path) -> None:
-    text = stdout or ""
+def _static_proof(stdout: str, artifact: Path, stderr: str = "") -> None:
+    text = f"{stdout or ''}\n{stderr or ''}"
     if scenario.HELLO_OUTPUT not in text:
-        raise SystemExit(f"missing {scenario.HELLO_OUTPUT!r} in guest stdout")
+        out_snip = (stdout or "")[:800]
+        err_snip = (stderr or "")[:400]
+        raise SystemExit(
+            f"missing {scenario.HELLO_OUTPUT!r} in guest stdout/stderr; "
+            f"stdout={out_snip!r} stderr={err_snip!r}"
+        )
     proven = (
         "statically linked" in text.lower()
         or ("NEEDED" not in text and "Shared library" not in text)
@@ -75,15 +81,26 @@ def _static_proof(stdout: str, artifact: Path) -> None:
         raise SystemExit(f"host artifact missing: {artifact}")
 
 
-def run_golden(*, force_disk: bool = False, skip_fetch: bool = False) -> dict:
+def run_golden(
+    *,
+    force_disk: bool = False,
+    skip_fetch: bool = False,
+    progress_path: str | None = None,
+) -> dict:
     ensure_share_dirs()
     set_sandbox_enabled(True)
     disk = scenario.DEFAULT_DISK_PATH
     log: dict = {"milestones": {}}
 
+    def _checkpoint() -> None:
+        if not progress_path:
+            return
+        Path(progress_path).write_text(json.dumps(log, indent=2), encoding="utf-8")
+
     # M0 — preflight
     pre = qemu_vm.check_sandbox_preflight()
     log["milestones"]["M0"] = pre
+    _checkpoint()
     if not pre.get("ok"):
         raise SystemExit(f"preflight failed: {pre}")
     if not pre.get("kernel") or not pre.get("toybox"):
@@ -107,6 +124,7 @@ def run_golden(*, force_disk: bool = False, skip_fetch: bool = False) -> dict:
     else:
         created = _require_ok("M1-create", handle_qemu_disk(create_params))
         log["milestones"]["M1"] = created
+    _checkpoint()
 
     # Host fetches (model-loaded-safe)
     if not skip_fetch:
@@ -115,15 +133,18 @@ def run_golden(*, force_disk: bool = False, skip_fetch: bool = False) -> dict:
             ("fetch-seed", "alpine-baselayout busybox"),
             ("fetch-gcc", "gcc musl-dev binutils file"),
         ):
+            print(f"fetching apk: {items}", flush=True)
             fetched = handle_qemu_fetch({"kind": "apk", "items": items})
             _require_ok(label, fetched)
             log.setdefault("fetches", []).append({"items": items, "ok": True})
+            _checkpoint()
 
     # M2 — mkfs
     m2 = "./share/tmp/m2-mkfs.sh"
     _write_script(m2, scenario.SCRIPT_M2_MKFS)
     from mlx_lfm_demo.tools import handle_linux_execution
 
+    print("M2 mkfs (memory=256)...", flush=True)
     r2 = handle_linux_execution(
         {
             "script_file_name": m2,
@@ -133,14 +154,20 @@ def run_golden(*, force_disk: bool = False, skip_fetch: bool = False) -> dict:
             "timeout": "120",
         }
     )
+    log["milestones"]["M2"] = {
+        "exit_code": r2.get("exit_code"),
+        "stdout": r2.get("stdout"),
+        "stderr": r2.get("stderr"),
+    }
+    _checkpoint()
     _require_ok("M2-mkfs", r2)
     if "mkfs ok" not in (r2.get("stdout") or ""):
         raise SystemExit(f"M2 missing 'mkfs ok': {r2}")
-    log["milestones"]["M2"] = {"exit_code": r2["exit_code"], "stdout": r2.get("stdout")}
 
     # M3 — seed
     m3 = "./share/tmp/m3-seed.sh"
     _write_script(m3, scenario.SCRIPT_M3_SEED)
+    print("M3 seed (memory=256)...", flush=True)
     r3 = handle_linux_execution(
         {
             "script_file_name": m3,
@@ -150,14 +177,20 @@ def run_golden(*, force_disk: bool = False, skip_fetch: bool = False) -> dict:
             "timeout": "300",
         }
     )
+    log["milestones"]["M3"] = {
+        "exit_code": r3.get("exit_code"),
+        "stdout": r3.get("stdout"),
+        "stderr": r3.get("stderr"),
+    }
+    _checkpoint()
     _require_ok("M3-seed", r3)
     if "seed ok" not in (r3.get("stdout") or ""):
         raise SystemExit(f"M3 missing 'seed ok': {r3}")
-    log["milestones"]["M3"] = {"exit_code": r3["exit_code"], "stdout": r3.get("stdout")}
 
     # M4–M6 — toolchain + static hello
     m4 = "./share/tmp/m4-compile.sh"
     _write_script(m4, scenario.SCRIPT_M4_COMPILE)
+    print("M4 compile (memory=512)...", flush=True)
     r4 = handle_linux_execution(
         {
             "script_file_name": m4,
@@ -167,16 +200,20 @@ def run_golden(*, force_disk: bool = False, skip_fetch: bool = False) -> dict:
             "timeout": "300",
         }
     )
+    log["milestones"]["M4"] = {
+        "exit_code": r4.get("exit_code"),
+        "stdout": r4.get("stdout"),
+        "stderr": r4.get("stderr"),
+        "console_log": r4.get("console_log"),
+    }
+    _checkpoint()
     _require_ok("M4-compile", r4)
     if "compile ok" not in (r4.get("stdout") or ""):
-        raise SystemExit(f"M4 missing 'compile ok': {r4}")
+        raise SystemExit(f"M4 missing 'compile ok': {json.dumps(r4)[:4000]}")
     artifact = Path(SHARE_TMP) / "hello"
-    _static_proof(r4.get("stdout") or "", artifact)
-    log["milestones"]["M4"] = {
-        "exit_code": r4["exit_code"],
-        "stdout": r4.get("stdout"),
-        "artifact_bytes": artifact.stat().st_size,
-    }
+    _static_proof(r4.get("stdout") or "", artifact, stderr=r4.get("stderr") or "")
+    log["milestones"]["M4"]["artifact_bytes"] = artifact.stat().st_size
+    _checkpoint()
 
     orphans = []
     if shutil.which("pgrep"):
@@ -221,9 +258,26 @@ def main() -> int:
     if not os.environ.get("QEMU_VM_HOME"):
         os.environ["QEMU_VM_HOME"] = str(REPO_ROOT / ".qemu-vm")
 
-    result = run_golden(force_disk=args.force_disk, skip_fetch=args.skip_fetch)
-    if args.json_out:
-        Path(args.json_out).write_text(json.dumps(result, indent=2), encoding="utf-8")
+    try:
+        result = run_golden(
+            force_disk=args.force_disk,
+            skip_fetch=args.skip_fetch,
+            progress_path=args.json_out,
+        )
+    except SystemExit as exc:
+        # progress_path already has the latest checkpoint; annotate error.
+        if args.json_out and Path(args.json_out).is_file():
+            try:
+                payload = json.loads(Path(args.json_out).read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                payload = {}
+            payload["ok"] = False
+            payload["error"] = str(exc)
+            Path(args.json_out).write_text(
+                json.dumps(payload, indent=2), encoding="utf-8"
+            )
+        raise
+
     print(json.dumps({"ok": True, "artifact": scenario.ARTIFACT_HOST_PATH}, indent=2))
     print("ALPINE_STATIC_C_GOLDEN_OK")
     return 0

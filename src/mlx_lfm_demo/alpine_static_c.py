@@ -87,8 +87,10 @@ cat > /mnt/disk/tmp/hello.c <<'C'
 #include <stdio.h>
 int main(void){ puts("hello-static"); return 0; }
 C
-SBX_ROOT=/mnt/disk sbx-chroot sh -c 'cd /tmp && gcc -O2 -Wall -Werror -static -o hello hello.c && ./hello && file hello && readelf -d hello | head -20'
-cp /mnt/disk/tmp/hello /mnt/share/tmp/hello
+SBX_ROOT=/mnt/disk sbx-chroot sh -c 'cd /tmp || exit 1; gcc -O2 -Wall -Werror -static -o hello hello.c || exit 1; ./hello || exit 1; file hello; readelf -d hello | head -20' > /tmp/compile.out 2>&1 || { cat /tmp/compile.out >&2; exit 1; }
+cat /tmp/compile.out
+grep -q hello-static /tmp/compile.out || { echo "hello-static missing from compile output" >&2; exit 1; }
+cp /mnt/disk/tmp/hello /mnt/share/tmp/hello || { echo "cp hello failed" >&2; exit 1; }
 umount /mnt/disk
 echo "compile ok"
 """
