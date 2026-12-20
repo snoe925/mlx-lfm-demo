@@ -160,7 +160,10 @@ Scripted golden path (no model; Mac + qemu-skill assets):
 
 ```bash
 export QEMU_VM_HOME="$(pwd)/.qemu-vm"
-PYTHONPATH=src python3 scripts/alpine_static_c_golden.py --force-disk
+# Needs Python >=3.13 (project requires-python); system /usr/bin/python3 on
+# macOS may be 3.9 — use Homebrew or ~/.local python3.13.
+export PYTHONPATH=src
+python3.13 scripts/alpine_static_c_golden.py --force-disk
 ```
 
 LFM3 path: enable sandbox, append the overlay from
