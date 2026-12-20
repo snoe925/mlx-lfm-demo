@@ -160,13 +160,10 @@ Scripted golden path (no model; Mac + qemu-skill assets):
 
 ```bash
 export QEMU_VM_HOME="$(pwd)/.qemu-vm"
-# Prefer uv (Homebrew/uv) so we get Python >=3.13; system /usr/bin/python3 on
-# macOS is often 3.9 and cannot import this package.
-uv run --python 3.13 --with-editable . \
-  python scripts/alpine_static_c_golden.py --force-disk
-# equivalent without uv install of the package:
-#   export PYTHONPATH=src
-#   uv run --python 3.13 python scripts/alpine_static_c_golden.py --force-disk
+# Prefer uv (Homebrew or astral) for Python >=3.13. Use PYTHONPATH=src so uv
+# does not need to install the MLX chat deps just to run the golden script.
+export PYTHONPATH=src
+uv run --python 3.13 python scripts/alpine_static_c_golden.py --force-disk
 ```
 
 LFM3 path: enable sandbox, append the overlay from

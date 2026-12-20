@@ -78,19 +78,22 @@ echo "seed ok"
 """
 
 SCRIPT_M4_COMPILE = """#!/bin/sh
+# Note: sbx-chroot bind-mounts the ramdisk /tmp over $SBX_ROOT/tmp, so write
+# sources under /tmp (ramdisk) — not /mnt/disk/tmp — before compiling.
 sbx-apk add e2fsprogs > /tmp/a.log 2>&1 || { cat /tmp/a.log >&2; exit 1; }
 [ -b /dev/vda ] || { echo "no /dev/vda -- pass --attach" >&2; exit 2; }
 mount -t ext4 /dev/vda /mnt/disk || { echo "mount failed" >&2; exit 1; }
 SBX_ROOT=/mnt/disk sbx-apk add gcc musl-dev binutils file > /tmp/g.log 2>&1 || { tail -20 /tmp/g.log >&2; exit 1; }
-mkdir -p /mnt/disk/tmp /mnt/share/tmp
-cat > /mnt/disk/tmp/hello.c <<'C'
+mkdir -p /mnt/share/tmp /mnt/disk/root
+cat > /tmp/hello.c <<'C'
 #include <stdio.h>
 int main(void){ puts("hello-static"); return 0; }
 C
 SBX_ROOT=/mnt/disk sbx-chroot sh -c 'cd /tmp || exit 1; gcc -O2 -Wall -Werror -static -o hello hello.c || exit 1; ./hello || exit 1; file hello; readelf -d hello | head -20' > /tmp/compile.out 2>&1 || { cat /tmp/compile.out >&2; exit 1; }
 cat /tmp/compile.out
 grep -q hello-static /tmp/compile.out || { echo "hello-static missing from compile output" >&2; exit 1; }
-cp /mnt/disk/tmp/hello /mnt/share/tmp/hello || { echo "cp hello failed" >&2; exit 1; }
+cp /tmp/hello /mnt/share/tmp/hello || { echo "cp hello to share failed" >&2; exit 1; }
+cp /tmp/hello /mnt/disk/root/hello || { echo "cp hello to disk failed" >&2; exit 1; }
 umount /mnt/disk
 echo "compile ok"
 """
