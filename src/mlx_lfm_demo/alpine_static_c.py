@@ -64,17 +64,26 @@ USER_PROMPT = (
 SCRIPT_M2_MKFS = """#!/bin/sh
 sbx-apk add e2fsprogs > /tmp/apk.log 2>&1 || { cat /tmp/apk.log >&2; exit 1; }
 [ -b /dev/vda ] || { echo "no /dev/vda -- pass --attach" >&2; exit 2; }
-sbx-chroot mkfs.ext4 -q -F -L alpine-c /dev/vda
-echo "mkfs ok"
+if mount -t ext4 /dev/vda /mnt/disk 2>/dev/null; then
+    umount /mnt/disk
+    echo "mkfs ok (already ext4)"
+else
+    sbx-chroot mkfs.ext4 -q -F -L alpine-c /dev/vda
+    echo "mkfs ok"
+fi
 """
 
 SCRIPT_M3_SEED = """#!/bin/sh
 sbx-apk add e2fsprogs > /tmp/apk.log 2>&1 || { cat /tmp/apk.log >&2; exit 1; }
 [ -b /dev/vda ] || { echo "no /dev/vda -- pass --attach" >&2; exit 2; }
 mount -t ext4 /dev/vda /mnt/disk || { echo "mount failed" >&2; exit 1; }
-SBX_ROOT=/mnt/disk sbx-apk add alpine-baselayout busybox > /tmp/apk2.log 2>&1 || { cat /tmp/apk2.log >&2; exit 1; }
+if [ -x /mnt/disk/bin/busybox ] || [ -x /mnt/disk/bin/sh ]; then
+    echo "seed ok (busybox already present)"
+else
+    SBX_ROOT=/mnt/disk sbx-apk add alpine-baselayout busybox > /tmp/apk2.log 2>&1 || { cat /tmp/apk2.log >&2; exit 1; }
+    echo "seed ok"
+fi
 umount /mnt/disk
-echo "seed ok"
 """
 
 SCRIPT_M4_COMPILE = """#!/bin/sh
