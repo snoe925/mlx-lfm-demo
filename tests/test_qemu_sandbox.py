@@ -56,9 +56,11 @@ def test_linux_sandbox_on_calls_adapter(monkeypatch):
 
     called = {}
 
-    def fake_run(path, memory="256", timeout=120):
+    def fake_run(path, memory="256", timeout=300, attach=None):
         called["path"] = path
         called["memory"] = memory
+        called["timeout"] = timeout
+        called["attach"] = attach
         return {
             "stdout": "hi\n",
             "stderr": "",

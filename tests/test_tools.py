@@ -639,9 +639,14 @@ def test_handle_clean_tmp_preserves_fetch_caches():
 def test_tools_schema_includes_qemu_fetch():
     names = {t["name"] for t in tools_module.TOOLS}
     assert "qemu_fetch" in names
+    assert "qemu_disk" in names
     assert "linux" in names
     linux = next(t for t in tools_module.TOOLS if t["name"] == "linux")
     assert "toybox" in linux["description"].lower() or "sandbox" in linux["description"].lower()
+    assert "attach" in linux["parameters"]["properties"]
+    assert "memory" in linux["parameters"]["properties"]
+    assert "timeout" in linux["parameters"]["properties"]
+
 
 
 # Silence unused-import warning for SANDBOX_ROOT when not referenced.

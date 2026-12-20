@@ -213,6 +213,20 @@ def main():
         default="chat_log.jsonl",
         help="Path for the JSONL chat log (default: chat_log.jsonl).",
     )
+    parser.add_argument(
+        "--scenario",
+        choices=["alpine-static-c"],
+        help=(
+            "Append a scenario overlay to the system prompt. "
+            "alpine-static-c: compiler-on-disk L4 demo (raises default max turns)."
+        ),
+    )
+    parser.add_argument(
+        "--max-turns",
+        type=int,
+        default=None,
+        help="Max tool-loop turns for --prompt mode (default 20; 32 with alpine-static-c).",
+    )
     args = parser.parse_args()
 
     if args.no_sandbox and args.sandbox:
@@ -267,6 +281,12 @@ def main():
     # for logging) would double that cost.
     chat = LfmChat()
 
+    if args.scenario == "alpine-static-c":
+        from .alpine_static_c import build_system_overlay
+
+        chat.system_content = build_system_overlay(chat.system_content)
+        print("Scenario overlay: alpine-static-c (compiler-on-disk L4)")
+
     if jsonl_path:
         _log_event(jsonl_path, "system_prompt", content=chat.system_content)
 
@@ -291,9 +311,20 @@ def main():
         conversation = [{"role": "user", "content": prompt_content}]
 
         # Process the chat loop (anti-spin: stop on repeated identical failed tools)
-        max_turns = 20
+        if args.max_turns is not None:
+            max_turns = args.max_turns
+        elif args.scenario == "alpine-static-c":
+            max_turns = 32
+        else:
+            max_turns = 20
         conversation = _run_tool_loop(chat, conversation, max_turns, jsonl_path)
         sys.exit(0)
+
+    # Interactive mode with scenario: seed the default user ask as a hint.
+    if args.scenario == "alpine-static-c":
+        from .alpine_static_c import USER_PROMPT as _ALPINE_USER_PROMPT
+
+        print(f"Hint (paste or edit): {_ALPINE_USER_PROMPT}\n")
 
     # Initialize conversation history for interactive mode
     conversation = []

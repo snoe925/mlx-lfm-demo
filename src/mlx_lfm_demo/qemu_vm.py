@@ -24,7 +24,10 @@ VENDOR_SANDBOX = REPO_ROOT / "vendor" / "qemu-vm" / "scripts" / "sandbox.py"
 # Default guest RAM for Mac / 8 GB unified-memory demos. Raise only for
 # heavy installs (e.g. gcc) and prefer unloading the model first.
 DEFAULT_MEMORY_MB = "256"
-DEFAULT_TIMEOUT_SEC = 120
+# Match qemu-skill CLI default (was 120 in the demo adapter; gcc/apk needs 300).
+DEFAULT_TIMEOUT_SEC = 300
+# Default qcow2 size for the Alpine static-C compiler disk demo.
+DEFAULT_DISK_SIZE = "1G"
 
 # Share subdirs that host fetches / guest installs use. Never wiped by
 # clean_tmp (which only walks ./share/tmp).
@@ -191,31 +194,57 @@ def check_sandbox_preflight() -> dict:
     return result
 
 
+def _resolve_attach_path(attach: str | Path | None) -> str | None:
+    """Resolve an attach disk path for qemu-skill.
+
+    sandbox.py ``chdir``s into ``QEMU_VM_HOME`` before opening ``--attach``,
+    so we always pass an absolute path. Relative ``./share/...`` paths are
+    resolved against the process cwd (demo repo root).
+    """
+    if attach is None or attach == "":
+        return None
+    path = Path(str(attach)).expanduser()
+    if not path.is_absolute():
+        path = (Path.cwd() / path).resolve()
+    else:
+        path = path.resolve()
+    return str(path)
+
+
 def run_script_in_sandbox(
     script_abs_path: str,
     memory: str = DEFAULT_MEMORY_MB,
     timeout: int = DEFAULT_TIMEOUT_SEC,
+    attach: str | None = None,
 ) -> dict:
     """Run ``script_abs_path`` via qemu-skill ``--run-script``.
 
+    Optional ``attach`` is passed as ``--attach`` (qcow2/raw as ``/dev/vda``).
     Returns ``{stdout, stderr, exit_code, console_log?}`` matching the skill
     JSON shape (and the demo's historical linux-tool contract).
     """
     ensure_vm_home_and_share()
     script = str(Path(script_abs_path).resolve())
+    extra = [
+        "--run-script",
+        script,
+        "--memory",
+        str(memory),
+        "--timeout",
+        str(int(timeout)),
+    ]
+    attach_abs = _resolve_attach_path(attach)
+    if attach_abs is not None:
+        if not Path(attach_abs).is_file():
+            return {
+                "stdout": "",
+                "stderr": f"sandbox: --attach disk not found: {attach_abs}",
+                "exit_code": -1,
+            }
+        extra.extend(["--attach", attach_abs])
     try:
         # Guest boot + task; give subprocess a little headroom over the skill timeout.
-        proc = _run_sandbox_cli(
-            [
-                "--run-script",
-                script,
-                "--memory",
-                str(memory),
-                "--timeout",
-                str(int(timeout)),
-            ],
-            timeout=int(timeout) + 60,
-        )
+        proc = _run_sandbox_cli(extra, timeout=int(timeout) + 60)
     except FileNotFoundError as exc:
         return {"stdout": "", "stderr": str(exc), "exit_code": -2}
     except subprocess.TimeoutExpired:
@@ -325,3 +354,119 @@ def qemu_fetch(
         if proc.stderr:
             result.setdefault("stderr", proc.stderr)
     return result
+
+
+def qemu_disk(
+    action: str,
+    path: str,
+    size: str = DEFAULT_DISK_SIZE,
+    format: str = "qcow2",
+    force: bool = False,
+) -> dict:
+    """Host-side disk image helpers (``qemu-img``).
+
+    Supported actions:
+      - ``create``: ``qemu-img create -f <format> <path> <size>``
+      - ``info``: ``qemu-img info --output=json <path>``
+    """
+    action = (action or "").strip().lower()
+    if action not in ("create", "info"):
+        return {"error": f"unknown action {action!r}; expected create|info"}
+
+    # Confine create/info to ./share (typically ./share/dl/*.qcow2).
+    # Import lazily to avoid circular imports at module load.
+    from .tools import get_safe_path, to_display_path, ensure_share_dirs
+
+    ensure_share_dirs()
+    safe = get_safe_path(path)
+    if safe is None:
+        return {
+            "error": (
+                "path must start with './share' "
+                "(e.g. './share/dl/alpine-c.qcow2')"
+            )
+        }
+
+    target = Path(safe)
+    display = to_display_path(str(target), is_dir=False)
+
+    if action == "info":
+        if not target.is_file():
+            return {"error": f"disk not found: {display}"}
+        try:
+            proc = subprocess.run(
+                ["qemu-img", "info", "--output=json", str(target)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except FileNotFoundError:
+            return {"error": "qemu-img not found on PATH (install Homebrew qemu)"}
+        except subprocess.TimeoutExpired:
+            return {"error": "qemu-img info timed out"}
+        if proc.returncode != 0:
+            return {
+                "error": "qemu-img info failed",
+                "stderr": (proc.stderr or "").strip(),
+                "exit_code": proc.returncode,
+            }
+        try:
+            info = json.loads(proc.stdout or "{}")
+        except json.JSONDecodeError:
+            return {
+                "error": "qemu-img info returned non-JSON",
+                "stdout": proc.stdout,
+            }
+        return {"ok": True, "path": display, "info": info}
+
+    # action == create
+    fmt = (format or "qcow2").strip().lower()
+    if fmt not in ("qcow2", "raw"):
+        return {"error": f"unsupported format {fmt!r}; expected qcow2|raw"}
+    size_str = (size or DEFAULT_DISK_SIZE).strip()
+    if not size_str:
+        return {"error": "missing size (e.g. '1G')"}
+
+    if target.exists() and not force:
+        return {
+            "error": (
+                f"disk already exists: {display} "
+                "(pass force=true to overwrite)"
+            ),
+            "path": display,
+        }
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists() and force:
+        try:
+            target.unlink()
+        except OSError as exc:
+            return {"error": f"could not remove existing disk: {exc}"}
+
+    try:
+        proc = subprocess.run(
+            ["qemu-img", "create", "-f", fmt, str(target), size_str],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except FileNotFoundError:
+        return {"error": "qemu-img not found on PATH (install Homebrew qemu)"}
+    except subprocess.TimeoutExpired:
+        return {"error": "qemu-img create timed out"}
+
+    if proc.returncode != 0:
+        return {
+            "error": "qemu-img create failed",
+            "stderr": (proc.stderr or "").strip(),
+            "stdout": (proc.stdout or "").strip(),
+            "exit_code": proc.returncode,
+        }
+
+    return {
+        "ok": True,
+        "path": display,
+        "size": size_str,
+        "format": fmt,
+        "stdout": (proc.stdout or "").strip(),
+    }

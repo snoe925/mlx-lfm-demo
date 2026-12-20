@@ -38,4 +38,5 @@ pythonpath = ["src"]
 addopts = "--disable-warnings"
 markers = [
     "qemu: live QEMU guest smoke (needs qemu-system-aarch64 + Image + toybox)",
+    "mac: Apple Silicon / Whisp Mac host only (HVF + Homebrew qemu)",
 ]

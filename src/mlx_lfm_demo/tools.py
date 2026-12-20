@@ -241,10 +241,23 @@ def parse_tool_args(args_str):
     return params
 
 
+def _parse_optional_int(raw, *, default: int, name: str):
+    """Parse an optional int tool param; return (value, error_dict_or_None)."""
+    if raw is None or raw == "":
+        return default, None
+    try:
+        return int(str(raw).strip()), None
+    except (TypeError, ValueError):
+        return None, {"error": f"invalid {name}: {raw!r} (expected integer)"}
+
+
 def handle_linux_execution(params):
     """
     Executes a script file located under ./share (typically ./share/tmp).
     The script runs with cwd set to its containing directory.
+
+    Optional sandbox params: ``attach`` (qcow2 as /dev/vda), ``memory``
+    (guest MB, default 256), ``timeout`` (seconds, default 300).
     """
     script_file_name = params.get("script_file_name", "")
     action = params.get("action", "run")
@@ -269,6 +282,36 @@ def handle_linux_execution(params):
     p = Path(safe)
     p.chmod(p.stat().st_mode | stat.S_IEXEC)
 
+    # Optional attach / memory / timeout (sandbox path). Host path ignores
+    # attach; timeout still bounds the subprocess when provided.
+    attach = params.get("attach") or None
+    if attach is not None:
+        attach = str(attach).strip() or None
+    if attach is not None:
+        attach_safe = get_safe_path(attach)
+        if attach_safe is None:
+            return {
+                "error": (
+                    "attach must start with './share' "
+                    "(e.g. './share/dl/alpine-c.qcow2')"
+                )
+            }
+        attach = to_display_path(attach_safe, is_dir=False)
+
+    memory_raw = params.get("memory")
+    if memory_raw is None or memory_raw == "":
+        memory = "256"
+    else:
+        memory = str(memory_raw).strip()
+
+    from .qemu_vm import DEFAULT_TIMEOUT_SEC
+
+    timeout, err = _parse_optional_int(
+        params.get("timeout"), default=DEFAULT_TIMEOUT_SEC, name="timeout"
+    )
+    if err is not None:
+        return err
+
     if USE_SANDBOX:
         # Route through vendored qemu-skill (Alpine virt + toybox ramdisk).
         # Host subprocess path below stays for unit tests / --no-sandbox.
@@ -281,7 +324,9 @@ def handle_linux_execution(params):
                 "exit_code": -2,
             }
         ensure_share_dirs()
-        return run_script_in_sandbox(str(p))
+        return run_script_in_sandbox(
+            str(p), memory=memory, timeout=timeout, attach=attach
+        )
 
     try:
         result = subprocess.run(
@@ -290,7 +335,7 @@ def handle_linux_execution(params):
             cwd=str(p.parent),
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=min(timeout, 60) if attach is None else timeout,
         )
         return {
             "stdout": result.stdout,
@@ -301,6 +346,28 @@ def handle_linux_execution(params):
         return {"stdout": "", "stderr": "Command timed out", "exit_code": -1}
     except Exception as e:
         return {"stdout": "", "stderr": f"Execution failed: {str(e)}", "exit_code": -2}
+
+
+def handle_qemu_disk(params):
+    """Create or inspect a qcow2/raw disk under ./share (typically ./share/dl/)."""
+    action = params.get("action", "create")
+    path = params.get("path", "")
+    size = params.get("size", "1G")
+    fmt = params.get("format", "qcow2")
+    force = str(params.get("force", "")).lower() in ("1", "true", "yes", "on")
+
+    if not path:
+        return {"error": "missing path (e.g. './share/dl/alpine-c.qcow2')"}
+
+    ensure_share_dirs()
+    try:
+        from .qemu_vm import qemu_disk
+    except ImportError as exc:
+        return {"error": f"qemu_vm adapter unavailable: {exc}"}
+
+    return qemu_disk(
+        action=action, path=path, size=size or "1G", format=fmt or "qcow2", force=force
+    )
 
 
 def handle_qemu_fetch(params):
@@ -626,6 +693,7 @@ TOOL_HANDLERS = {
     "wget": handle_wget,
     "clean_tmp": handle_clean_tmp,
     "qemu_fetch": handle_qemu_fetch,
+    "qemu_disk": handle_qemu_disk,
 }
 
 
@@ -803,9 +871,11 @@ TOOLS = [
             "Runs a shell script under ./share (typically ./share/tmp). "
             "With sandbox ON the guest is toybox sh (no network, cwd is share tmp); "
             "returns JSON {stdout, stderr, exit_code, console_log?}. "
-            "If a binary is missing, use qemu_fetch on the host then retry "
-            "(e.g. sbx-apk add after fetch-apk). Long logic: write a helper and "
-            "run via sbx-chroot sh after busybox is installed."
+            "Optional attach=./share/dl/*.qcow2 exposes the disk as /dev/vda. "
+            "Default memory=256; use memory=512 for gcc install/compile. "
+            "Default timeout=300. If a binary is missing, use qemu_fetch on the "
+            "host then retry (e.g. sbx-apk add after fetch-apk). Long logic: "
+            "write a helper and run via sbx-chroot sh after busybox is installed."
         ),
         "parameters": {
             "type": "object",
@@ -822,8 +892,70 @@ TOOLS = [
                     "enum": ["run"],
                     "description": "run action will run the script.",
                 },
+                "attach": {
+                    "type": "string",
+                    "description": (
+                        "Optional qcow2/raw disk under ./share to attach as "
+                        "/dev/vda (e.g. './share/dl/alpine-c.qcow2')."
+                    ),
+                },
+                "memory": {
+                    "type": "string",
+                    "description": (
+                        "Optional guest RAM in MB (default '256'). Use '512' "
+                        "for gcc install/compile on 8 GB Macs."
+                    ),
+                },
+                "timeout": {
+                    "type": "string",
+                    "description": (
+                        "Optional guest timeout in seconds (default '300')."
+                    ),
+                },
             },
             "required": ["script_file_name", "action"],
+        },
+    },
+    {
+        "name": "qemu_disk",
+        "description": (
+            "Host-only disk image helper via qemu-img. "
+            "action=create makes a qcow2 under ./share/dl/ (default size 1G); "
+            "action=info returns qemu-img JSON. Never create huge disks inside "
+            "the guest ramdisk."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["create", "info"],
+                    "description": "create a new image, or info on an existing one.",
+                },
+                "path": {
+                    "type": "string",
+                    "description": (
+                        "Disk path under ./share (e.g. './share/dl/alpine-c.qcow2')."
+                    ),
+                },
+                "size": {
+                    "type": "string",
+                    "description": "For create: size string (default '1G').",
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["qcow2", "raw"],
+                    "description": "For create: image format (default qcow2).",
+                },
+                "force": {
+                    "type": "string",
+                    "description": (
+                        "Optional. Set to 'true' to overwrite an existing disk "
+                        "(confirm with the user first)."
+                    ),
+                },
+            },
+            "required": ["action", "path"],
         },
     },
     {
