@@ -37,8 +37,9 @@ line `hello-static`.
    `SBX_ROOT=/mnt/disk sbx-apk add …` (memory 256, timeout 300).
 4. **M4** — fetch `gcc musl-dev binutils file`; install onto disk
    (`SBX_ROOT=/mnt/disk`); use memory=`512`, timeout=`300`.
-5. **M5–M6** — write hello.c on the disk, `gcc -O2 -Wall -Werror -static -o hello`,
-   run it, prove static (`file` contains `statically linked` or `readelf -d`
+5. **M5–M6** — write hello.c under ramdisk `/tmp` (sbx-chroot bind-mounts `/tmp`
+   over the disk tmp), compile with disk `gcc -static`, prove static
+   (`file` contains `statically linked` / `static-pie linked`, or `readelf -d`
    has no NEEDED), copy binary to `/mnt/share/tmp/hello`.
 
 ### Rules for this scenario
@@ -103,7 +104,9 @@ cat /tmp/compile.out
 grep -q hello-static /tmp/compile.out || { echo "hello-static missing from compile output" >&2; exit 1; }
 cp /tmp/hello /mnt/share/tmp/hello || { echo "cp hello to share failed" >&2; exit 1; }
 cp /tmp/hello /mnt/disk/root/hello || { echo "cp hello to disk failed" >&2; exit 1; }
-umount /mnt/disk
+# sbx-chroot bind-mounts under the disk root; tear them down before umount.
+umount /mnt/disk/tmp /mnt/disk/mnt/share /mnt/disk/dev /mnt/disk/sys /mnt/disk/proc 2>/dev/null
+umount /mnt/disk || umount -l /mnt/disk 2>/dev/null || true
 echo "compile ok"
 """
 

@@ -64,8 +64,10 @@ def _static_proof(stdout: str, artifact: Path, stderr: str = "") -> None:
             f"missing {scenario.HELLO_OUTPUT!r} in guest stdout/stderr; "
             f"stdout={out_snip!r} stderr={err_snip!r}"
         )
+    low = text.lower()
     proven = (
-        "statically linked" in text.lower()
+        "statically linked" in low
+        or "static-pie linked" in low
         or ("NEEDED" not in text and "Shared library" not in text)
     )
     if not proven and "Dynamic section" in text:
