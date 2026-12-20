@@ -45,12 +45,14 @@ git submodule update --init --recursive
 
 # Tools
 The tools are: `read_file`, `write_file`, `list_files`, `wget`, `qemu_fetch`,
-`clean_tmp`, and `linux`.
+`qemu_disk`, `clean_tmp`, and `linux`.
 
 All tool I/O is confined to `./share/`. Scripts and downloads live under
 `./share/tmp/`; host fetch caches use `./share/{apk,dl,wheels,modules}` and
 persistent guest installs use `./share/rootfs/`. Subdirectories anywhere under
-`./share/` are allowed.
+`./share/` are allowed. `qemu_disk` creates qcow2 images under `./share/dl/`
+(default **1G**). `linux` accepts optional `attach`, `memory` (default 256),
+and `timeout` (default 300) when sandbox is ON.
 
 Every path passed to a tool MUST start with `./share/` — for example
 `./share/a`, `./share/tmp/`, `./share/tmp/run_date.sh`. Bare names, `tmp/...`,
@@ -135,8 +137,9 @@ toybox are ~50 MB minimum; full apk/python/gcc caches under the VM home can
 approach ~1 GB — keep `./.qemu-vm` off iCloud Desktop.
 
 On **8 GB** unified memory: keep guest RAM at the **256 MB** default while the
-LFM3 model is loaded. Use `--memory 512` only for heavy installs (gcc), and
-prefer quitting the chat first.
+LFM3 model is loaded. Use `memory=512` (linux tool) / `--memory 512` only for
+heavy installs (gcc). Prefer unloading the model if the 512 MB guest OOMs;
+host `qemu_fetch` is always fine with the model loaded.
 
 Host fetches for the offline guest:
 
@@ -146,6 +149,23 @@ python3 vendor/qemu-vm/scripts/sandbox.py --home "$QEMU_VM_HOME" --fetch-apk pyt
 ```
 
 Then in a guest script: `sbx-apk add python3` and `sbx-chroot …`.
+
+## Alpine static-C compiler disk (L4)
+
+Goal: a reusable qcow2 under `./share/dl/alpine-c.qcow2` with musl/gcc that
+can `gcc -static` a hello printing `hello-static`, proven static, with the
+binary at `./share/tmp/hello`.
+
+Scripted golden path (no model; Mac + qemu-skill assets):
+
+```bash
+export QEMU_VM_HOME="$(pwd)/.qemu-vm"
+PYTHONPATH=src python3 scripts/alpine_static_c_golden.py --force-disk
+```
+
+LFM3 path: enable sandbox, append the overlay from
+`mlx_lfm_demo.alpine_static_c.SCENARIO_OVERLAY` to the system prompt (or paste
+it), raise max turns (~24–32), and ask the model to build the disk.
 
 Legacy UTM/`sandbox.qcow2`/`Image.gz` BusyBox install paths in `src/sandbox.py`
 are **deprecated**; the hot path is qemu-skill only.
@@ -159,11 +179,14 @@ Customize this file to make the model achieve a specific goal.
 
 ```bash
 # Unit tests (host linux path; qemu mocked where needed)
-pytest tests/test_tools.py tests/test_qemu_sandbox.py -q
+pytest tests/test_tools.py tests/test_qemu_sandbox.py tests/test_alpine_static_c_golden.py -q
 
 # Live model tests (Apple Silicon + MLX)
 pytest tests/test_lfm_chat.py -q
 
 # Optional live QEMU smoke (needs qemu-system-aarch64 + downloaded Image/toybox)
 pytest -m qemu tests/test_qemu_sandbox.py -q
+
+# Optional full Alpine static-C golden (Mac; slow; network for first apk fetch)
+pytest -m "qemu and mac" tests/test_alpine_static_c_golden.py -q
 ```
