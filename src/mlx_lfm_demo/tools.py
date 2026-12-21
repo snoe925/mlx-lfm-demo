@@ -444,6 +444,133 @@ def handle_read_file(params):
         return {"error": str(e)}
 
 
+# ---------------------------------------------------------------------------
+# read_doc: allowlisted host docs under docs/domain/ (not ./share)
+# ---------------------------------------------------------------------------
+
+DOMAIN_DOCS_REL = Path("docs") / "domain"
+READ_DOC_MAX_BYTES = 32 * 1024
+READ_DOC_TRUNCATION_MARKER = "\n\n[truncated: doc exceeds 32 KiB cap]\n"
+
+
+def find_domain_docs_root() -> Path | None:
+    """Locate docs/domain relative to cwd or the package's repo checkout."""
+    candidates = [
+        Path.cwd() / DOMAIN_DOCS_REL,
+        Path(__file__).resolve().parents[2] / DOMAIN_DOCS_REL,
+    ]
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate.resolve()
+    return None
+
+
+def _domain_docs_allowlist(root: Path) -> set[str]:
+    """Basenames without .md that may be read (every *.md under the root)."""
+    return {p.stem for p in root.glob("*.md") if p.is_file()}
+
+
+def _resolve_domain_doc_path(
+    *, name: str | None, path: str | None, root: Path
+) -> Path | dict:
+    """Resolve name or path to an absolute file under docs/domain.
+
+    Returns a Path on success, or an error dict.
+    """
+    if name and path:
+        return {"error": "provide either name or path, not both"}
+    if not name and not path:
+        return {"error": "missing name or path"}
+
+    allow = _domain_docs_allowlist(root)
+    root_real = root.resolve()
+
+    if name:
+        key = name.strip()
+        if key.endswith(".md"):
+            key = key[: -len(".md")]
+        if "/" in key or "\\" in key or key in (".", "..") or not key:
+            return {"error": f"invalid doc name: {name!r}"}
+        if key not in allow and key != "README":
+            # README.md stem is README; also allow explicit index.
+            return {
+                "error": (
+                    f"unknown doc name {name!r}; "
+                    f"known: {', '.join(sorted(allow))}"
+                )
+            }
+        candidate = (root / f"{key}.md").resolve()
+    else:
+        raw = path.strip()
+        # Accept docs/domain/foo.md or ./docs/domain/foo.md
+        if raw.startswith("./"):
+            raw = raw[2:]
+        parts = Path(raw).parts
+        if ".." in parts or Path(raw).is_absolute():
+            return {"error": "path must stay under docs/domain/"}
+        if parts[:2] != ("docs", "domain"):
+            return {
+                "error": (
+                    "path must be under docs/domain/ "
+                    "(e.g. docs/domain/tmp-ramfs-vs-disk.md)"
+                )
+            }
+        candidate = (Path.cwd() / raw).resolve()
+        # Also try relative to domain root's parent/parent if cwd differs.
+        if not candidate.is_file():
+            alt = (root_real.parent.parent / raw).resolve()
+            if alt.is_file():
+                candidate = alt
+
+    try:
+        if os.path.commonpath([str(candidate), str(root_real)]) != str(root_real):
+            return {"error": "path escapes docs/domain/"}
+    except ValueError:
+        return {"error": "path escapes docs/domain/"}
+
+    if not candidate.is_file():
+        return {"error": f"doc not found: {candidate.name}"}
+    return candidate
+
+
+def handle_read_doc(params):
+    """Read a short domain/exercise doc shipped under docs/domain/."""
+    name = params.get("name")
+    path = params.get("path")
+    if name is not None and not isinstance(name, str):
+        return {"error": "name must be a string"}
+    if path is not None and not isinstance(path, str):
+        return {"error": "path must be a string"}
+
+    root = find_domain_docs_root()
+    if root is None:
+        return {"error": "docs/domain/ not found (run from repo checkout)"}
+
+    resolved = _resolve_domain_doc_path(name=name or None, path=path or None, root=root)
+    if isinstance(resolved, dict):
+        return resolved
+
+    try:
+        data = resolved.read_bytes()
+    except OSError as e:
+        return {"error": str(e)}
+
+    truncated = False
+    if len(data) > READ_DOC_MAX_BYTES:
+        data = data[:READ_DOC_MAX_BYTES]
+        truncated = True
+
+    text = data.decode("utf-8", errors="replace")
+    if truncated:
+        text = text + READ_DOC_TRUNCATION_MARKER
+    return {
+        "ok": True,
+        "name": resolved.stem,
+        "path": f"docs/domain/{resolved.name}",
+        "content": text,
+    }
+
+
 # Interpreters the model routinely picks when writing shell/python scripts.
 # We use this list to detect and repair the common failure mode where the
 # model emits a shebang without the required trailing newline, e.g.:
@@ -689,6 +816,7 @@ TOOL_HANDLERS = {
     "linux": handle_linux_execution,
     "list_files": handle_list_files,
     "read_file": handle_read_file,
+    "read_doc": handle_read_doc,
     "write_file": handle_write_file,
     "wget": handle_wget,
     "clean_tmp": handle_clean_tmp,
@@ -1113,6 +1241,35 @@ TOOLS = [
                 }
             },
             "required": ["file_path"],
+        },
+    },
+    {
+        "name": "read_doc",
+        "description": (
+            "Read a short domain/exercise doc shipped under docs/domain/ "
+            "(host checkout; not ./share). Use name=alpine-static-c-exercise "
+            "(or qemu-disk-images, linux-filesystems, tmp-ramfs-vs-disk) before "
+            "writing guest mkfs/apk scripts. Provide name OR path, not both."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": (
+                        "Doc key from docs/domain/README.md "
+                        "(e.g. 'alpine-static-c-exercise')."
+                    ),
+                },
+                "path": {
+                    "type": "string",
+                    "description": (
+                        "Repo-relative path under docs/domain/ "
+                        "(e.g. 'docs/domain/tmp-ramfs-vs-disk.md')."
+                    ),
+                },
+            },
+            "required": [],
         },
     },
     {

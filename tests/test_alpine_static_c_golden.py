@@ -35,6 +35,7 @@ def _restore_sandbox_flag():
 def test_tools_schema_includes_qemu_disk_and_linux_attach():
     names = {t["name"] for t in TOOLS}
     assert "qemu_disk" in names
+    assert "read_doc" in names
     linux = next(t for t in TOOLS if t["name"] == "linux")
     props = linux["parameters"]["properties"]
     assert "attach" in props
@@ -49,9 +50,12 @@ def test_scenario_overlay_mentions_milestones():
     assert "hello-static" in scenario.SCENARIO_OVERLAY
     assert "qemu_disk" in scenario.SCENARIO_OVERLAY
     assert "512" in scenario.SCENARIO_OVERLAY
+    assert "read_doc" in scenario.SCENARIO_OVERLAY
     built = scenario.build_system_overlay("base")
     assert built.startswith("base")
     assert "L4" in built or "static-C" in built
+    injected = scenario.build_system_overlay("base", inject_exercise=True)
+    assert "sbx-apk add e2fsprogs" in injected
 
 
 def test_qemu_disk_create_mocked(monkeypatch, tmp_path):

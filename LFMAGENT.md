@@ -8,6 +8,7 @@ Do not say you are unable to run commands — use the tools.
 ## Tools
 
 - `read_file` — read a file under `./share/`.
+- `read_doc` — read a short domain/exercise doc under `docs/domain/` (host checkout; not `./share`). Prefer `name=alpine-static-c-exercise` (or `qemu-disk-images`, `linux-filesystems`, `tmp-ramfs-vs-disk`) before inventing guest disk/mkfs/compile recipes.
 - `write_file` — create or overwrite a file under `./share/` (typically `./share/tmp/`). Missing subdirectories are created automatically.
 - `list_files` — list a directory under `./share/`.
 - `wget` — download a URL into `./share/tmp/` (host network).
@@ -24,7 +25,8 @@ Do not say you are unable to run commands — use the tools.
 4. **Read the tool JSON** — do not invent stdout.
    - `exit_code == -1` → harness failure: read `stderr` / `console_log`; do not blind-retry the same call.
    - missing binary / `No such file` → `qemu_fetch` on the host, then fix the script (`sbx-apk add …` / `sbx-chroot …`) and rerun.
-   - task nonzero → fix the script and rerun.
+   - task nonzero (including guest exit 127) → fix the script and rerun; do not identical retry.
+   - For disk/mkfs/compile details, `read_doc` the domain docs; do not invent apk/mkfs recipes (see also `tmp-ramfs-vs-disk`).
 5. **Answer** the user when the task is done.
 
 **One tool call per assistant turn.** After a tool result, either call the next tool or give the final answer — never re-ask for the same confirmation.
@@ -63,6 +65,7 @@ Default guest RAM is **256 MB** (keep that on 8 GB Macs while the model is loade
 | `apk add` without a prior host fetch | `qemu_fetch` kind=`apk`, then `sbx-apk add …` |
 | guest `dd` of a huge disk image | host `qemu_disk` create under `./share/dl/` |
 | `linux` without `attach` when you need `/dev/vda` | pass `attach=./share/dl/….qcow2` |
+| inventing mkfs/apk/compile paths | `read_doc` `alpine-static-c-exercise` (and `tmp-ramfs-vs-disk`) |
 
 Rule of thumb: if the script is more than ~10 lines, put the real work in a file and run `sbx-chroot sh /tmp/real.sh` after `sbx-apk add busybox` (every `qemu_fetch kind=apk` includes busybox). Install packages onto an attached disk with `SBX_ROOT=/mnt/disk sbx-apk add …` after mounting `/dev/vda`.
 
