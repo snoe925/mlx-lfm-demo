@@ -12,6 +12,8 @@ dependencies = [
     "mlx>=0.31.1",
     # Liquid routes LFM3 Apple Silicon through mlx-vlm (not mlx-lm).
     "mlx-vlm==0.8.0",
+    # MiniCPM5-*-MLX loads via mlx-lm (tool parser minicpm5 since ~0.31).
+    "mlx-lm>=0.31",
     "qemu.qmp",
     "ruff>=0.15.10",
     "transformers>=5.5.0",

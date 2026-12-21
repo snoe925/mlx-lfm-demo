@@ -1,8 +1,12 @@
 from typing import List, Dict, Any, Optional
 
 from .chat import Chat
-from .model import DEFAULT_MODEL_NAME
-from .tools import tool_call, extract_xml_tool_calls
+from .model import DEFAULT_MODEL_NAME, resolve_model_name
+from .tools import (
+    tool_call,
+    extract_xml_tool_calls,
+    extract_minicpm_tool_calls,
+)
 
 TOOL_START_TOKEN = "<tool_call>"
 TOOL_END_TOKEN = "</tool_call>"
@@ -15,10 +19,28 @@ TOOL_RESULT_NUDGE = (
 )
 
 
+def _assistant_has_tool_call(content: str) -> bool:
+    if not content:
+        return False
+    if extract_minicpm_tool_calls(content):
+        return True
+    if extract_xml_tool_calls(content):
+        return True
+    return (
+        "<|tool_call_start|>" in content
+        and "(" in content
+        and ")" in content
+    )
+
+
 class LfmChat(Chat):
-    def __init__(self, model_name: Optional[str] = None):
-        resolved_model_name = model_name or DEFAULT_MODEL_NAME
-        super().__init__(model_name=resolved_model_name)
+    def __init__(
+        self,
+        model_name: Optional[str] = None,
+        backend: Optional[str] = None,
+    ):
+        resolved_model_name = resolve_model_name(model_name or DEFAULT_MODEL_NAME)
+        super().__init__(model_name=resolved_model_name, backend=backend)
         self.tool_call_count = 0
 
     def chat(
@@ -49,20 +71,14 @@ class LfmChat(Chat):
         while i < len(updated_messages):
             msg = updated_messages[i]
             content = msg.get("content") or ""
-            has_xml = bool(extract_xml_tool_calls(content))
-            has_legacy = (
-                "<|tool_call_start|>" in content
-                and "(" in content
-                and ")" in content
-            )
             if (
                 msg["role"] == "assistant"
                 and not msg.get("tool_executed")
-                and (has_xml or has_legacy)
+                and _assistant_has_tool_call(content)
             ):
                 result = tool_call(content)
                 msg["tool_executed"] = True
-                self.tool_call_count += 1
+                self.tool_call_count = getattr(self, "tool_call_count", 0) + 1
                 updated_messages.append(
                     {"role": "tool", "content": f"{result}{TOOL_RESULT_NUDGE}"}
                 )
@@ -85,18 +101,7 @@ class LfmChat(Chat):
         """
         Execute a raw assistant tool-call payload.
 
-        LFM3 XML example::
-
-            <tool_call>
-            <function=write_file>
-            <parameter=file_path>
-            ./share/tmp/date_script.sh
-            </parameter>
-            <parameter=content>
-            #!/bin/bash
-            date
-            </parameter>
-            </function>
-            </tool_call>
+        Supports LFM3 XML, MiniCPM5 ``<function name=…>``, and legacy
+        LFM2.5 pythonic forms (see ``tools.tool_call``).
         """
         return {"role": "tool", "content": tool_call(content)}

@@ -11,6 +11,8 @@ from mlx_lfm_demo.tools import (
     parse_tool_args,
     tool_call,
     extract_xml_tool_calls,
+    extract_minicpm_tool_calls,
+    strip_think_blocks,
     SANDBOX_ROOT,
     SHARE_ROOT,
     SHARE_TMP,
@@ -379,6 +381,82 @@ def test_extract_xml_tool_calls_parses_lfm3_write_file():
     assert calls[0]["name"] == "write_file"
     assert calls[0]["arguments"]["file_path"] == "./share/tmp/_xml.sh"
     assert calls[0]["arguments"]["content"] == "#!/bin/sh\ndate"
+
+
+def test_extract_minicpm_tool_calls_parses_function_param_and_cdata():
+    raw = (
+        "<think>plan: write a date script</think>\n"
+        '<function name="write_file">'
+        '<param name="file_path">./share/tmp/_minicpm_w.sh</param>'
+        '<param name="content"><![CDATA[#!/bin/sh\ndate]]></param>'
+        "</function>"
+    )
+    assert "plan: write" not in strip_think_blocks(raw)
+    calls = extract_minicpm_tool_calls(raw)
+    assert len(calls) == 1
+    assert calls[0]["name"] == "write_file"
+    assert calls[0]["arguments"]["file_path"] == "./share/tmp/_minicpm_w.sh"
+    assert calls[0]["arguments"]["content"] == "#!/bin/sh\ndate"
+    # LFM3 extractor must not treat MiniCPM as qwen3_coder.
+    assert extract_xml_tool_calls(raw) == []
+
+
+def test_tool_call_minicpm_write_file_and_linux():
+    write_xml = (
+        '<function name="write_file">'
+        '<param name="file_path">./share/tmp/_minicpm_run.sh</param>'
+        '<param name="content"><![CDATA[#!/bin/sh\necho minicpm-ok]]></param>'
+        "</function>"
+    )
+    assert json.loads(tool_call(write_xml)) == "SUCCESS"
+    abs_path = os.path.join(SHARE_TMP, "_minicpm_run.sh")
+    try:
+        with open(abs_path, "r") as f:
+            body = f.read()
+        assert body.startswith("#!/bin/sh\n")
+        assert "minicpm-ok" in body
+
+        tools_module.USE_SANDBOX = False
+        linux_xml = (
+            '<function name="linux">'
+            '<param name="script_file_name">./share/tmp/_minicpm_run.sh</param>'
+            '<param name="action">run</param>'
+            "</function>"
+        )
+        result = json.loads(tool_call(linux_xml))
+        assert result["exit_code"] == 0
+        assert "minicpm-ok" in result["stdout"]
+    finally:
+        tools_module.USE_SANDBOX = False
+        if os.path.exists(abs_path):
+            os.remove(abs_path)
+
+
+def test_tool_call_prefers_minicpm_over_lfm3_when_both_present():
+    mixed = (
+        '<function name="write_file">'
+        '<param name="file_path">./share/tmp/_prefer_minicpm.txt</param>'
+        '<param name="content">from-minicpm</param>'
+        "</function>\n"
+        "<tool_call>\n"
+        "<function=write_file>\n"
+        "<parameter=file_path>\n"
+        "./share/tmp/_prefer_minicpm.txt\n"
+        "</parameter>\n"
+        "<parameter=content>\n"
+        "from-lfm3\n"
+        "</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+    assert json.loads(tool_call(mixed)) == "SUCCESS"
+    abs_path = os.path.join(SHARE_TMP, "_prefer_minicpm.txt")
+    try:
+        with open(abs_path, "r") as f:
+            assert f.read() == "from-minicpm"
+    finally:
+        if os.path.exists(abs_path):
+            os.remove(abs_path)
 
 
 def test_tool_call_xml_write_file_and_linux():

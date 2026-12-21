@@ -752,6 +752,20 @@ _TOOL_CALL_XML_RE = re.compile(
     r"<tool_call>(.*?)</tool_call>", re.DOTALL | re.IGNORECASE
 )
 
+# MiniCPM5 XML: <function name="fn"><param name="p">value</param></function>
+# Distinct from LFM3's <function=fn> (no `name=` attribute).
+MINICPM_FUNCTION_MARKER = "<function name="
+_MINICPM_FUNCTION_RE = re.compile(
+    r"<function\s+name=(['\"])([^'\"]+)\1\s*>(.*?)</function>",
+    re.DOTALL | re.IGNORECASE,
+)
+_MINICPM_PARAM_RE = re.compile(
+    r"<param\s+name=(['\"])([^'\"]+)\1\s*>(.*?)</param>",
+    re.DOTALL | re.IGNORECASE,
+)
+_CDATA_RE = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.DOTALL)
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+
 
 def _strip_xml_param_value(value: str) -> str:
     """Normalize a qwen3_coder / LFM3 parameter body.
@@ -766,6 +780,65 @@ def _strip_xml_param_value(value: str) -> str:
     if value.endswith("\n"):
         value = value[:-1]
     return value
+
+
+def _unwrap_minicpm_param_value(value: str) -> str:
+    """Unwrap MiniCPM CDATA and normalize outer newlines."""
+    if not isinstance(value, str):
+        return ""
+    stripped = value.strip()
+    match = _CDATA_RE.fullmatch(stripped)
+    if match:
+        return match.group(1)
+    # Template may leave whitespace around a CDATA-only body.
+    embedded = _CDATA_RE.search(value)
+    if embedded and value.strip().startswith("<![CDATA["):
+        return embedded.group(1)
+    return _strip_xml_param_value(value)
+
+
+def strip_think_blocks(text: str) -> str:
+    """Remove MiniCPM / hybrid ``<think>...</think>`` blocks from model text."""
+    if not isinstance(text, str) or "<think>" not in text.lower():
+        return text
+    return _THINK_BLOCK_RE.sub("", text)
+
+
+def extract_minicpm_tool_calls(text: str) -> list[dict]:
+    """
+    Parse MiniCPM5 XML tool calls from model output.
+
+    Expected shape::
+
+        <think>optional reasoning</think>
+        <function name="write_file"><param name="file_path">./share/tmp/a.sh</param>
+        <param name="content"><![CDATA[#!/bin/sh
+        date]]></param></function>
+
+    Returns a list of ``{"name": str, "arguments": dict}``. Empty when no
+    well-formed MiniCPM function call is present.
+    """
+    if not isinstance(text, str):
+        return []
+    # Fast reject: require the MiniCPM attribute form (not LFM3 <function=name>).
+    if "function" not in text.lower() or "name=" not in text.lower():
+        return []
+    if MINICPM_FUNCTION_MARKER not in text and "<function name='" not in text:
+        # Also accept single-quoted name= form via the regex below; marker check
+        # above covers the common double-quote path from the chat template.
+        if not re.search(r"<function\s+name=", text, re.IGNORECASE):
+            return []
+
+    calls = []
+    for match in _MINICPM_FUNCTION_RE.finditer(text):
+        func_name = match.group(2).strip()
+        func_body = match.group(3)
+        params = {}
+        for param_match in _MINICPM_PARAM_RE.finditer(func_body):
+            param_name = param_match.group(2).strip()
+            params[param_name] = _unwrap_minicpm_param_value(param_match.group(3))
+        calls.append({"name": func_name, "arguments": params})
+    return calls
 
 
 def extract_xml_tool_calls(text: str) -> list[dict]:
@@ -812,8 +885,17 @@ def _dispatch_tool(tool_name: str, params: dict) -> str:
     return json.dumps(str(result))
 
 
+def _tool_call_minicpm(tool_call_str: str) -> str | None:
+    """Dispatch the first MiniCPM XML tool call, or return None if none found."""
+    calls = extract_minicpm_tool_calls(tool_call_str)
+    if not calls:
+        return None
+    call = calls[0]
+    return _dispatch_tool(call["name"], call["arguments"])
+
+
 def _tool_call_xml(tool_call_str: str) -> str | None:
-    """Dispatch the first XML tool call, or return None if none found."""
+    """Dispatch the first LFM3 XML tool call, or return None if none found."""
     calls = extract_xml_tool_calls(tool_call_str)
     if not calls:
         return None
@@ -851,11 +933,16 @@ def tool_call(tool_call_str):
     """
     Parse a tool-call string and dispatch it to the matching handler.
 
-    Prefers LFM3 XML / qwen3_coder (``<tool_call>`` / ``<function=`` /
-    ``<parameter=``). Falls back to the older LFM2.5 pythonic
-    ``name(key="value")`` form when no XML call is present.
+    Preference order:
+
+    1. MiniCPM5 ``<function name="…"><param name="…">…</param></function>``
+    2. LFM3 XML / qwen3_coder (``<tool_call>`` / ``<function=`` / ``<parameter=``)
+    3. Legacy LFM2.5 pythonic ``name(key="value")``
     """
     try:
+        minicpm_result = _tool_call_minicpm(tool_call_str)
+        if minicpm_result is not None:
+            return minicpm_result
         xml_result = _tool_call_xml(tool_call_str)
         if xml_result is not None:
             return xml_result
