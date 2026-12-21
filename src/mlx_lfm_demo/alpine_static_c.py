@@ -1,10 +1,13 @@
 """Alpine static-C compiler-on-disk scenario helpers.
 
 Scenario overlay for LFM3 evals, guest script bodies for the golden path
-(M1–M6), and shared constants. See docs/alpine-static-c-demo-plan.md.
+(M1–M6), domain exercise markdown generation, and shared constants.
+See docs/domain/ and docs/alpine-static-c-demo-plan.md (Project store).
 """
 
 from __future__ import annotations
+
+from pathlib import Path
 
 DEFAULT_DISK_PATH = "./share/dl/alpine-c.qcow2"
 DEFAULT_DISK_SIZE = "1G"
@@ -28,19 +31,30 @@ Compile a C hello with `-static`, run it, prove it is statically linked, and
 leave `./share/tmp/hello` on the host. Success stdout must contain the exact
 line `hello-static`.
 
+### First actions (required)
+
+1. Call `read_doc` with `name=alpine-static-c-exercise` before writing guest
+   scripts. Read `qemu-disk-images`, `linux-filesystems`, or
+   `tmp-ramfs-vs-disk` if unsure.
+2. **Copy** the fenced guest scripts from that doc into `write_file`. Do
+   **not** invent mkfs / apk / `SBX_ROOT` recipes.
+3. Resume: if `./share/dl/alpine-c.qcow2` already exists, skip create (use
+   `list_files` / `qemu_disk info`) and advance. Never identical failed create.
+4. Compile under ramdisk `/tmp` inside `sbx-chroot`; copy out to
+   `/mnt/share/tmp/hello` (see `tmp-ramfs-vs-disk`).
+5. Any **nonzero guest `exit_code`** (including 127): rewrite the script
+   (usually missing `sbx-apk add`), then retry — never identical retry.
+
 ### Milestones (advance; do not restart from M1 if later evidence exists)
 
-1. **M1** — `qemu_disk` action=create path=`./share/dl/alpine-c.qcow2` size=`1G`.
-2. **M2** — `qemu_fetch` kind=apk items=`e2fsprogs`; write mkfs script; `linux`
-   with attach + memory=`256` + timeout=`120` → `mkfs.ext4 -L alpine-c /dev/vda`.
-3. **M3** — fetch `alpine-baselayout busybox`; seed onto disk with
-   `SBX_ROOT=/mnt/disk sbx-apk add …` (memory 256, timeout 300).
-4. **M4** — fetch `gcc musl-dev binutils file`; install onto disk
-   (`SBX_ROOT=/mnt/disk`); use memory=`512`, timeout=`300`.
-5. **M5–M6** — write hello.c under ramdisk `/tmp` (sbx-chroot bind-mounts `/tmp`
-   over the disk tmp), compile with disk `gcc -static`, prove static
-   (`file` contains `statically linked` / `static-pie linked`, or `readelf -d`
-   has no NEEDED), copy binary to `/mnt/share/tmp/hello`.
+1. **M1** — `qemu_disk` action=create path=`./share/dl/alpine-c.qcow2` size=`1G`
+   (skip if present).
+2. **M2** — fetch `e2fsprogs`; copy mkfs script from exercise doc; `linux`
+   attach + memory=`256` + timeout=`120`.
+3. **M3** — fetch `alpine-baselayout busybox`; copy seed script; memory 256,
+   timeout 300.
+4. **M4–M6** — fetch `gcc musl-dev binutils file`; copy compile script;
+   memory=`512`, timeout=`300`.
 
 ### Rules for this scenario
 
@@ -49,19 +63,20 @@ line `hello-static`.
 - Keep memory=`256` for mkfs/seed; raise to `512` only for gcc install/compile.
 - Missing binary → `qemu_fetch`; never invent guest network.
 - One tool call per turn. After M6 evidence, **answer** with tool JSON quotes.
-- If the same failed `linux` call repeats twice without changing
-  attach/memory/timeout/script, stop and report.
+- If the same failed tool call repeats twice without changing arguments/script,
+  stop and report (anti-spin; guest exit > 0 counts as failure).
 """.strip()
 
 USER_PROMPT = (
     "Build an Alpine disk image at ./share/dl/alpine-c.qcow2 that can compile "
     "static C hellos. Format it, install gcc+musl-dev onto the attached disk, "
     "compile a hello that prints hello-static with gcc -static, prove the ELF "
-    "is statically linked, and copy the binary to ./share/tmp/hello. Use the "
-    "tools; one tool call per turn."
+    "is statically linked, and copy the binary to ./share/tmp/hello. Start with "
+    "read_doc name=alpine-static-c-exercise and copy the fenced guest scripts — "
+    "do not invent mkfs/apk recipes. One tool call per turn."
 )
 
-# Guest bodies (toybox-safe launchers).
+# Guest bodies (toybox-safe launchers). Source of truth for golden + exercise doc.
 SCRIPT_M2_MKFS = """#!/bin/sh
 sbx-apk add e2fsprogs > /tmp/apk.log 2>&1 || { cat /tmp/apk.log >&2; exit 1; }
 [ -b /dev/vda ] || { echo "no /dev/vda -- pass --attach" >&2; exit 2; }
@@ -110,8 +125,136 @@ umount /mnt/disk || umount -l /mnt/disk 2>/dev/null || true
 echo "compile ok"
 """
 
+# Markers so tests can extract fenced bodies from the generated exercise doc.
+EXERCISE_FENCE_M2 = "script-m2-mkfs"
+EXERCISE_FENCE_M3 = "script-m3-seed"
+EXERCISE_FENCE_M4 = "script-m4-compile"
 
-def build_system_overlay(base_system: str) -> str:
-    """Append the scenario overlay to an existing system prompt string."""
+
+def render_exercise_markdown() -> str:
+    """Build alpine-static-c-exercise.md from SCRIPT_M* (single source of truth)."""
+    return f"""# Alpine static-C exercise (complete runbook)
+
+**Goal (L4):** reusable qcow2 at `./share/dl/alpine-c.qcow2` with musl/gcc;
+`gcc -static` hello prints `hello-static`; prove static; leave
+`./share/tmp/hello` on the host; no qemu orphans.
+
+**Success criteria:** disk path exists and is formatted; compile stdout /
+artifact contain `hello-static`; `file` / `readelf` show statically linked;
+host `./share/tmp/hello` present.
+
+**Tool rhythm:** one tool call per turn. Prefer `read_doc` → `list_files` /
+`qemu_disk` → `qemu_fetch` → `write_file` → `linux` → … → answer.
+
+**Memory / timeout:** 256 + 120 for mkfs; 256 + 300 for seed; **512** + 300
+for gcc install/compile.
+
+## Do not invent
+
+Small models: **copy** the fenced scripts below into `write_file` content.
+Do not rewrite mkfs/apk/`SBX_ROOT` logic unless a tool error proves a
+specific line wrong. After any nonzero guest exit, fix the script — never
+identical retry.
+
+## Ordered steps
+
+1. Optional: `read_doc` `alpine-static-c-exercise` (and domain docs if unsure).
+2. **M1** — If `./share/dl/alpine-c.qcow2` missing: `qemu_disk` create `1G`.
+   If present: skip (or `info`); never identical failed create.
+3. **Fetch** — Prefer few `qemu_fetch` apk lines: `e2fsprogs`, then
+   `alpine-baselayout busybox`, then `gcc musl-dev binutils file`.
+4. **M2** — Write the mkfs script; `linux` with
+   `attach=./share/dl/alpine-c.qcow2`, memory=`256`, timeout=`120`.
+5. **M3** — Seed script; attach; memory=`256`, timeout=`300`.
+6. **M4–M6** — Compile script (includes install + hello + static proof +
+   copy-out); attach; memory=`512`, timeout=`300`.
+7. **Verify** — `list_files ./share/tmp/`; final answer quotes tool JSON
+   (`hello-static`, statically linked).
+
+Keep **three** guest scripts (M2 / M3 / M4) matching the golden path.
+Combining M4–M6 into one boot is intentional.
+
+## M2 — mkfs (`{EXERCISE_FENCE_M2}`)
+
+```{EXERCISE_FENCE_M2}
+{SCRIPT_M2_MKFS.rstrip()}
+```
+
+## M3 — seed (`{EXERCISE_FENCE_M3}`)
+
+```{EXERCISE_FENCE_M3}
+{SCRIPT_M3_SEED.rstrip()}
+```
+
+## M4–M6 — compile (`{EXERCISE_FENCE_M4}`)
+
+```{EXERCISE_FENCE_M4}
+{SCRIPT_M4_COMPILE.rstrip()}
+```
+"""
+
+
+def exercise_doc_path(repo_root: Path | None = None) -> Path:
+    """Repo-relative path to the generated exercise markdown."""
+    root = repo_root or Path.cwd()
+    return root / "docs" / "domain" / "alpine-static-c-exercise.md"
+
+
+def write_exercise_markdown(repo_root: Path | None = None) -> Path:
+    """Write docs/domain/alpine-static-c-exercise.md from SCRIPT_M* constants."""
+    path = exercise_doc_path(repo_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(render_exercise_markdown(), encoding="utf-8")
+    return path
+
+
+def render_exercise_inject() -> str:
+    """Compact inject block for --inject-exercise (weaker models)."""
+    return f"""
+## Injected exercise scripts (copy into write_file)
+
+Do not invent mkfs/apk recipes. Use these exact bodies.
+
+### M2 mkfs (linux: attach, memory=256, timeout=120)
+
+```
+{SCRIPT_M2_MKFS.rstrip()}
+```
+
+### M3 seed (linux: attach, memory=256, timeout=300)
+
+```
+{SCRIPT_M3_SEED.rstrip()}
+```
+
+### M4–M6 compile (linux: attach, memory=512, timeout=300)
+
+```
+{SCRIPT_M4_COMPILE.rstrip()}
+```
+""".strip()
+
+
+def build_system_overlay(base_system: str, *, inject_exercise: bool = False) -> str:
+    """Append the scenario overlay (and optional exercise inject) to system prompt."""
     base = (base_system or "").rstrip()
-    return f"{base}\n\n{SCENARIO_OVERLAY}\n"
+    parts = [base, SCENARIO_OVERLAY]
+    if inject_exercise:
+        parts.append(render_exercise_inject())
+    return "\n\n".join(parts) + "\n"
+
+
+def extract_fenced_script(markdown: str, fence_tag: str) -> str:
+    """Return the body inside a ```<fence_tag> ... ``` block (trailing newline)."""
+    open_tag = f"```{fence_tag}\n"
+    start = markdown.find(open_tag)
+    if start < 0:
+        raise ValueError(f"missing fence {fence_tag!r}")
+    start += len(open_tag)
+    end = markdown.find("\n```", start)
+    if end < 0:
+        raise ValueError(f"unclosed fence {fence_tag!r}")
+    body = markdown[start:end]
+    if not body.endswith("\n"):
+        body += "\n"
+    return body

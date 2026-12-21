@@ -57,10 +57,12 @@ git submodule update --init --recursive
 ```
 
 # Tools
-The tools are: `read_file`, `write_file`, `list_files`, `wget`, `qemu_fetch`,
-`qemu_disk`, `clean_tmp`, and `linux`.
+The tools are: `read_file`, `read_doc`, `write_file`, `list_files`, `wget`,
+`qemu_fetch`, `qemu_disk`, `clean_tmp`, and `linux`.
 
-All tool I/O is confined to `./share/`. Scripts and downloads live under
+All tool I/O is confined to `./share/` **except** `read_doc`, which reads
+short allowlisted markdown under `docs/domain/` (disk/mkfs/`/tmp` facts and
+the alpine-static-c exercise runbook). Scripts and downloads live under
 `./share/tmp/`; host fetch caches use `./share/{apk,dl,wheels,modules}` and
 persistent guest installs use `./share/rootfs/`. Subdirectories anywhere under
 `./share/` are allowed. `qemu_disk` creates qcow2 images under `./share/dl/`
@@ -183,12 +185,20 @@ uv run --python 3.13 python scripts/alpine_static_c_golden.py --force-disk
 
 Live model path (LFM3 or MiniCPM5): enable sandbox, use
 `--scenario alpine-static-c` (raises default max turns to 32), and ask the
-model to build the disk. Example MiniCPM trial:
+model to build the disk. Domain docs live in `docs/domain/`; the model should
+`read_doc` the exercise script (or pass `--inject-exercise` to pre-inject
+script bodies for weaker models). Example MiniCPM trial:
 
 ```bash
 uv run --python 3.13 --with-editable . python -m mlx_lfm_demo.main \
-  --model minicpm5 --sandbox --scenario alpine-static-c --max-turns 32 \
-  --prompt /path/to/prompt.txt
+  --model minicpm5 --sandbox --scenario alpine-static-c --inject-exercise \
+  --max-turns 32 --prompt /path/to/prompt.txt
+```
+
+Regenerate the exercise markdown after editing `SCRIPT_M*` constants:
+
+```bash
+PYTHONPATH=src python3 scripts/generate_domain_exercise.py
 ```
 
 Legacy UTM/`sandbox.qcow2`/`Image.gz` BusyBox install paths in `src/sandbox.py`

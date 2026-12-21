@@ -108,7 +108,11 @@ def _strip_tool_nudge(tool_content: str) -> str:
 
 
 def _tool_result_looks_failed(tool_content: str) -> bool:
-    """Heuristic: treat harness -1 / explicit error JSON as a failed call."""
+    """Heuristic: treat harness errors and any nonzero guest exit as failed.
+
+    Guest exit_code > 0 (e.g. 127 missing mkfs.ext4) must trip anti-spin the
+    same way as harness exit_code < 0 or an explicit JSON ``error`` key.
+    """
     if not tool_content:
         return True
     body = _strip_tool_nudge(tool_content)
@@ -120,7 +124,7 @@ def _tool_result_looks_failed(tool_content: str) -> bool:
         if "error" in payload:
             return True
         exit_code = payload.get("exit_code")
-        if exit_code is not None and int(exit_code) < 0:
+        if exit_code is not None and int(exit_code) != 0:
             return True
     return False
 
@@ -225,6 +229,14 @@ def main():
         ),
     )
     parser.add_argument(
+        "--inject-exercise",
+        action="store_true",
+        help=(
+            "With --scenario alpine-static-c, also inject the full guest script "
+            "bodies into the system prompt (hybrid docs path for weaker models)."
+        ),
+    )
+    parser.add_argument(
         "--max-turns",
         type=int,
         default=None,
@@ -253,6 +265,8 @@ def main():
 
     if args.no_sandbox and args.sandbox:
         parser.error("--sandbox and --no-sandbox are mutually exclusive")
+    if args.inject_exercise and args.scenario != "alpine-static-c":
+        parser.error("--inject-exercise requires --scenario alpine-static-c")
 
     tools.set_sandbox_enabled(not args.no_sandbox)
 
@@ -307,8 +321,11 @@ def main():
     if args.scenario == "alpine-static-c":
         from .alpine_static_c import build_system_overlay
 
-        chat.system_content = build_system_overlay(chat.system_content)
-        print("Scenario overlay: alpine-static-c (compiler-on-disk L4)")
+        chat.system_content = build_system_overlay(
+            chat.system_content, inject_exercise=args.inject_exercise
+        )
+        inject_note = " + inject-exercise" if args.inject_exercise else ""
+        print(f"Scenario overlay: alpine-static-c (compiler-on-disk L4){inject_note}")
 
     if jsonl_path:
         _log_event(
