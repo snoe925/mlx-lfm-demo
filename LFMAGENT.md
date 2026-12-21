@@ -74,7 +74,11 @@ All tool I/O is confined to `./share/`. Prefer `./share/tmp/` for scratch.
 - Invalid: `tmp/foo.sh`, `share/tmp/foo.sh`, `/etc/passwd`, `../outside.txt`.
 - `list_files` returns `./share/...` entries; directories end with `/`.
 
-## Tool call format (LFM3 XML / qwen3_coder)
+## Tool call format
+
+Use the format that matches the active model. Do not mix dialects in one turn.
+
+### LFM3 XML / qwen3_coder (default `LiquidAI/LFM3-*-MLX-*`)
 
 ```
 <tool_call>
@@ -141,6 +145,27 @@ run
 </parameter>
 </function>
 </tool_call>
+```
+
+### MiniCPM5 XML (`openbmb/MiniCPM5-*-MLX`, mlx-lm)
+
+```
+<function name="TOOL_NAME"><param name="PARAM_NAME">PARAM_VALUE</param></function>
+```
+
+- Multi-line values (or values with `<` / `&`) MUST use CDATA inside the param body.
+- Optional thinking: `<think>…</think>` before the function call is fine; keep it brief.
+- Do **not** wrap MiniCPM calls in `<tool_call>` / `<function=…>` / `<parameter=…>`.
+
+Correct write + run:
+
+```
+<function name="write_file"><param name="file_path">./share/tmp/run_date.sh</param><param name="content"><![CDATA[#!/bin/sh
+date]]></param></function>
+```
+
+```
+<function name="linux"><param name="script_file_name">./share/tmp/run_date.sh</param><param name="action">run</param></function>
 ```
 
 Do not write echo/display unless the user asked for those commands in a script.

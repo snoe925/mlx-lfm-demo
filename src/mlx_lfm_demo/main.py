@@ -5,6 +5,7 @@ import sys
 import json
 import datetime
 from .lfm_chat import LfmChat
+from .model import DEFAULT_MODEL_NAME, BACKEND_MLX_VLM, BACKEND_MLX_LM
 from . import tools
 
 
@@ -76,10 +77,12 @@ def _assistant_tool_signature(content: str) -> str:
     """Stable fingerprint of the first tool call in an assistant message."""
     if not content:
         return ""
-    # Prefer XML function name + first parameter body snippet.
-    xml_calls = tools.extract_xml_tool_calls(content)
-    if xml_calls:
-        call = xml_calls[0]
+    # Prefer MiniCPM, then LFM3 XML function name + arguments.
+    calls = tools.extract_minicpm_tool_calls(content) or tools.extract_xml_tool_calls(
+        content
+    )
+    if calls:
+        call = calls[0]
         args = call.get("arguments") or {}
         return json.dumps(
             {"name": call.get("name"), "arguments": args},
@@ -227,6 +230,25 @@ def main():
         default=None,
         help="Max tool-loop turns for --prompt mode (default 20; 32 with alpine-static-c).",
     )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help=(
+            "HF / MLX model id or alias. Default: "
+            f"{DEFAULT_MODEL_NAME}. Aliases: lfm3, minicpm5 "
+            "(openbmb/MiniCPM5-2B-MLX via mlx-lm)."
+        ),
+    )
+    parser.add_argument(
+        "--backend",
+        choices=[BACKEND_MLX_VLM, BACKEND_MLX_LM],
+        default=None,
+        help=(
+            "Inference backend. Default: mlx-vlm for LFM3, mlx-lm for MiniCPM. "
+            "Override only when needed."
+        ),
+    )
     args = parser.parse_args()
 
     if args.no_sandbox and args.sandbox:
@@ -279,7 +301,8 @@ def main():
     # interactive mode. LfmChat() loads model weights which is the slowest
     # step in startup; constructing it twice (once just to grab system_content
     # for logging) would double that cost.
-    chat = LfmChat()
+    chat = LfmChat(model_name=args.model, backend=args.backend)
+    print(f"Model: {chat.model_name} (backend={chat.backend})")
 
     if args.scenario == "alpine-static-c":
         from .alpine_static_c import build_system_overlay
@@ -288,7 +311,13 @@ def main():
         print("Scenario overlay: alpine-static-c (compiler-on-disk L4)")
 
     if jsonl_path:
-        _log_event(jsonl_path, "system_prompt", content=chat.system_content)
+        _log_event(
+            jsonl_path,
+            "system_prompt",
+            content=chat.system_content,
+            model=chat.model_name,
+            backend=chat.backend,
+        )
 
     # Handle prompt argument if provided
     if args.prompt is not None:

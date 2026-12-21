@@ -5,22 +5,35 @@ Run the LiquidAI LFM model with optional Linux execution in a QEMU aarch64
 guest via the vendored [qemu-skill](https://github.com/snoe925/qemu-skill)
 (`vendor/qemu-vm`).
 
-## Model
+## Models
 
 Default checkpoint: [`LiquidAI/LFM3-1.7B-MLX-4bit`](https://huggingface.co/LiquidAI/LFM3-1.7B-MLX-4bit)
 (official Liquid AI MLX 4-bit build of [LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B)).
 
-| | |
-| --- | --- |
-| Parameters | ~1.73B |
-| MLX 4-bit weights | **~0.97 GB** |
-| Memory target | Fits ~8 GB Apple Silicon unified memory with room for KV / thinking |
-| Loader | `mlx_vlm.load` + `mlx_vlm.stream_generate` (`mlx-vlm==0.8.0`) |
-| Tool calls | LFM3 XML / `qwen3_coder` (`<tool_call>` / `<function=` / `<parameter=`) |
+Selectable trial checkpoint: [`openbmb/MiniCPM5-2B-MLX`](https://huggingface.co/openbmb/MiniCPM5-2B-MLX)
+(official OpenBMB MLX 4-bit; ~1.42 GB). Alias: `--model minicpm5`.
+
+| | LFM3-1.7B (default) | MiniCPM5-2B |
+| --- | --- | --- |
+| MLX 4-bit weights | **~0.97 GB** | **~1.42 GB** |
+| Memory target | Fits ~8 GB Apple Silicon with KV / QEMU headroom | Same; more headroom than 8B MiniCPM |
+| Loader / backend | `mlx-vlm==0.8.0` | `mlx-lm>=0.31` |
+| Tool calls | LFM3 XML / `qwen3_coder` (`<tool_call>` / `<function=` / `<parameter=`) | MiniCPM XML (`<function name=` / `<param name=` + optional `<think>` / CDATA) |
 
 Liquid’s on-device MLX docs route **LFM3 through MLX-VLM**; `mlx-lm` does not load
-LFM3-1.7B yet. Override at construction time with
-`LfmChat(model_name="...")` if you want another Liquid / MLX checkpoint.
+LFM3-1.7B yet. MiniCPM5-*-MLX is the reverse: use **mlx-lm** (not mlx-vlm).
+
+```bash
+# Default LFM3
+uv run --python 3.13 --with-editable . python -m mlx_lfm_demo.main --sandbox
+
+# MiniCPM5-2B trial (alias or full HF id)
+uv run --python 3.13 --with-editable . python -m mlx_lfm_demo.main \
+  --model minicpm5 --sandbox
+```
+
+Override at construction time with `LfmChat(model_name="minicpm5")` or
+`LfmChat(model_name="openbmb/MiniCPM5-2B-MLX", backend="mlx-lm")`.
 
 # Unsafe tool calls
 THIS PROGRAM MAKES UNSAFE AI TOOL CALLS
@@ -62,7 +75,9 @@ directories end with a trailing `/`.
 
 LFM3 emits XML tool calls (a superset of `qwen3_coder`). Parameter bodies are
 literal text inside `<parameter=…>` tags (newlines are real newlines, not
-`\n` escapes). The parser also still accepts the older LFM2.5 pythonic
+`\n` escapes). MiniCPM5 emits `<function name="…"><param name="…">…</param></function>`
+(with CDATA for multi-line values and optional `<think>` blocks). The harness
+accepts MiniCPM first, then LFM3 XML, then the older LFM2.5 pythonic
 `name(key="value")` form as a fallback. See `LFMAGENT.md`.
 
 The `linux` tool runs a script under `./share/`. With sandbox ON it executes
@@ -166,9 +181,15 @@ export PYTHONPATH=src
 uv run --python 3.13 python scripts/alpine_static_c_golden.py --force-disk
 ```
 
-LFM3 path: enable sandbox, append the overlay from
-`mlx_lfm_demo.alpine_static_c.SCENARIO_OVERLAY` to the system prompt (or paste
-it), raise max turns (~24–32), and ask the model to build the disk.
+Live model path (LFM3 or MiniCPM5): enable sandbox, use
+`--scenario alpine-static-c` (raises default max turns to 32), and ask the
+model to build the disk. Example MiniCPM trial:
+
+```bash
+uv run --python 3.13 --with-editable . python -m mlx_lfm_demo.main \
+  --model minicpm5 --sandbox --scenario alpine-static-c --max-turns 32 \
+  --prompt /path/to/prompt.txt
+```
 
 Legacy UTM/`sandbox.qcow2`/`Image.gz` BusyBox install paths in `src/sandbox.py`
 are **deprecated**; the hot path is qemu-skill only.
