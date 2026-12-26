@@ -25,6 +25,7 @@ from .tools import TOOLS, extract_minicpm_tool_calls, extract_xml_tool_calls
 TOOL_START_TOKEN = "<tool_call>"
 TOOL_END_TOKEN = "</tool_call>"
 
+
 def _complete_tool_call_ready(content: str) -> bool:
     """True when the assistant text already contains a complete tool call."""
     if not content:
