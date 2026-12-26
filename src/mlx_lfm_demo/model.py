@@ -25,15 +25,18 @@ MODEL_ALIASES = {
 }
 
 # Liquid-recommended sampling for LFM3 text via mlx_vlm.generate.
+# Per-turn generation budget: Liquid's MLX quickstart uses --max-tokens 16384.
+# Prefer complete answers over a leftover 2048 demo cap that truncated turns.
 DEFAULT_TEMPERATURE = 0.1
 DEFAULT_TOP_K = 50
 DEFAULT_REPETITION_PENALTY = 1.1
-DEFAULT_MAX_TOKENS = 2048
+DEFAULT_MAX_TOKENS = 16384
 
 # OpenBMB-recommended MiniCPM5-2B Think mode (mlx-lm).
+# Same per-turn budget as LFM3 so both backends can finish long replies.
 MINICPM_TEMPERATURE = 1.0
 MINICPM_TOP_P = 0.95
-MINICPM_MAX_TOKENS = 2048
+MINICPM_MAX_TOKENS = 16384
 
 
 def resolve_model_name(model_name: str | None = None) -> str:

@@ -65,6 +65,11 @@ class Chat(BaseChat):
         self.tokenizer = None
         self.tools = TOOLS
         self.system_content = ""
+        self.last_finish_reason = None
+        self.last_generation_tokens = 0
+        self.last_max_tokens = (
+            MINICPM_MAX_TOKENS if self.backend == BACKEND_MLX_LM else DEFAULT_MAX_TOKENS
+        )
 
         # Always load the resolved checkpoint. Callers that need an unloaded
         # instance (unit tests) should use ``Chat.__new__`` / ``LfmChat.__new__``.
@@ -158,10 +163,48 @@ class Chat(BaseChat):
             except TypeError:
                 return apply(chat_messages, add_generation_prompt=True)
 
+    def max_tokens_for_backend(self) -> int:
+        if getattr(self, "backend", None) == BACKEND_MLX_LM:
+            return MINICPM_MAX_TOKENS
+        return DEFAULT_MAX_TOKENS
+
+    def generation_truncated(self) -> bool:
+        return getattr(self, "last_finish_reason", None) == "length"
+
+    def _reset_generation_status(self) -> None:
+        self.last_finish_reason = None
+        self.last_generation_tokens = 0
+        self.last_max_tokens = self.max_tokens_for_backend()
+
+    def _record_generation_chunk(self, response: Any) -> None:
+        """Keep finish_reason even when the terminal chunk has empty text.
+
+        mlx-lm and mlx-vlm both yield a last chunk whose ``text`` may be empty
+        and whose ``finish_reason`` is ``"stop"`` or ``"length"``.
+        """
+        reason = getattr(response, "finish_reason", None)
+        if reason:
+            self.last_finish_reason = reason
+        tokens = getattr(response, "generation_tokens", None)
+        if tokens is not None:
+            self.last_generation_tokens = int(tokens)
+
+    def _finalize_generation_status(self) -> None:
+        max_tokens = getattr(self, "last_max_tokens", None) or (
+            self.max_tokens_for_backend()
+        )
+        tokens = getattr(self, "last_generation_tokens", 0) or 0
+        if self.last_finish_reason is None and max_tokens and tokens >= max_tokens:
+            self.last_finish_reason = "length"
+
     def _stream_assistant_text(self, prompt: str) -> str:
+        self._reset_generation_status()
         if self.backend == BACKEND_MLX_LM:
-            return self._stream_assistant_text_mlx_lm(prompt)
-        return self._stream_assistant_text_mlx_vlm(prompt)
+            text = self._stream_assistant_text_mlx_lm(prompt)
+        else:
+            text = self._stream_assistant_text_mlx_vlm(prompt)
+        self._finalize_generation_status()
+        return text
 
     def _stream_assistant_text_mlx_vlm(self, prompt: str) -> str:
         from mlx_vlm import stream_generate
@@ -171,12 +214,13 @@ class Chat(BaseChat):
             self.model,
             self.processor,
             prompt,
-            max_tokens=DEFAULT_MAX_TOKENS,
+            max_tokens=self.last_max_tokens,
             temperature=DEFAULT_TEMPERATURE,
             top_k=DEFAULT_TOP_K,
             repetition_penalty=DEFAULT_REPETITION_PENALTY,
             enable_thinking=True,
         ):
+            self._record_generation_chunk(response)
             if not response.text:
                 continue
             assistant_response += response.text
@@ -185,7 +229,7 @@ class Chat(BaseChat):
     def _stream_assistant_text_mlx_lm(self, prompt: str) -> str:
         from mlx_lm import stream_generate
 
-        kwargs: Dict[str, Any] = {"max_tokens": MINICPM_MAX_TOKENS}
+        kwargs: Dict[str, Any] = {"max_tokens": self.last_max_tokens}
         # mlx-lm >=0.22 prefers sampler=; older builds accept temp/top_p kwargs.
         try:
             from mlx_lm.sample_utils import make_sampler
@@ -201,6 +245,7 @@ class Chat(BaseChat):
         for response in stream_generate(
             self.model, self.tokenizer, prompt=prompt, **kwargs
         ):
+            self._record_generation_chunk(response)
             text = getattr(response, "text", None)
             if not text:
                 continue
@@ -211,6 +256,8 @@ class Chat(BaseChat):
         self, messages: List[Dict[str, Any]], canned_response: Optional[str] = None
     ) -> List[Dict[str, Any]]:
         if canned_response is not None:
+            self._reset_generation_status()
+            self.last_finish_reason = "stop"
             return messages + [{"role": "assistant", "content": canned_response}]
 
         if not messages or messages[0].get("role") != "system":

@@ -4,7 +4,7 @@ import re
 import sys
 import json
 import datetime
-from .lfm_chat import LfmChat
+from .lfm_chat import LfmChat, _assistant_has_tool_call
 from .model import DEFAULT_MODEL_NAME, BACKEND_MLX_VLM, BACKEND_MLX_LM
 from . import tools
 
@@ -146,6 +146,25 @@ def _run_tool_loop(chat, conversation, max_turns, jsonl_path):
         if conversation and conversation[-1].get("role") == "assistant":
             assistant_content = conversation[-1].get("content") or ""
         signature = _assistant_tool_signature(assistant_content)
+        truncated = getattr(chat, "last_finish_reason", None) == "length"
+        if truncated:
+            max_tokens = getattr(chat, "last_max_tokens", None)
+            tokens = getattr(chat, "last_generation_tokens", None)
+            cap_note = f" after {tokens} tokens" if tokens else ""
+            limit_note = f" (max_tokens={max_tokens})" if max_tokens else ""
+            print(
+                "WARNING: generation hit the token cap"
+                f"{cap_note}{limit_note}; this assistant turn was truncated.",
+                flush=True,
+            )
+            if jsonl_path:
+                _log_event(
+                    jsonl_path,
+                    "generation_truncated",
+                    finish_reason=getattr(chat, "last_finish_reason", None),
+                    generation_tokens=tokens,
+                    max_tokens=max_tokens,
+                )
 
         previous_conversation = list(conversation)
         conversation = chat.execute_tool_calls(conversation)
@@ -156,6 +175,13 @@ def _run_tool_loop(chat, conversation, max_turns, jsonl_path):
             )
 
         if len(previous_conversation) == len(conversation):
+            if truncated and not _assistant_has_tool_call(assistant_content):
+                print(
+                    "Stopping: truncated generation produced no complete tool call; "
+                    "this is not a finished answer.",
+                    flush=True,
+                )
+                break
             print("user", flush=True)
             break
 
