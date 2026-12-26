@@ -47,6 +47,10 @@ class LfmChat(Chat):
         self, messages: List[Dict[str, Any]], canned_response: Optional[str] = None
     ) -> List[Dict[str, Any]]:
         if canned_response is not None:
+            reset = getattr(self, "_reset_generation_status", None)
+            if callable(reset):
+                reset()
+                self.last_finish_reason = "stop"
             return [dict(m) for m in messages] + [
                 {"role": "assistant", "content": canned_response}
             ]

@@ -4,7 +4,7 @@ import re
 import sys
 import json
 import datetime
-from .lfm_chat import LfmChat
+from .lfm_chat import LfmChat, _assistant_has_tool_call
 from .model import DEFAULT_MODEL_NAME, BACKEND_MLX_VLM, BACKEND_MLX_LM
 from . import tools
 
@@ -146,6 +146,45 @@ def _run_tool_loop(chat, conversation, max_turns, jsonl_path):
         if conversation and conversation[-1].get("role") == "assistant":
             assistant_content = conversation[-1].get("content") or ""
         signature = _assistant_tool_signature(assistant_content)
+        finish_reason = getattr(chat, "last_finish_reason", None)
+        truncated = finish_reason in ("length", "timeout")
+        if truncated:
+            max_tokens = getattr(chat, "last_max_tokens", None)
+            tokens = getattr(chat, "last_generation_tokens", None)
+            timeout = getattr(chat, "last_turn_timeout_seconds", None)
+            elapsed = getattr(chat, "last_elapsed_seconds", None)
+            if finish_reason == "timeout":
+                elapsed_note = (
+                    f" after {elapsed:.0f}s" if isinstance(elapsed, (int, float)) else ""
+                )
+                limit_note = (
+                    f" (limit {timeout:.0f}s)"
+                    if isinstance(timeout, (int, float))
+                    else ""
+                )
+                print(
+                    "WARNING: generation hit the time limit"
+                    f"{elapsed_note}{limit_note}; this assistant turn was truncated.",
+                    flush=True,
+                )
+            else:
+                cap_note = f" after {tokens} tokens" if tokens else ""
+                limit_note = f" (max_tokens={max_tokens})" if max_tokens else ""
+                print(
+                    "WARNING: generation hit the context token ceiling"
+                    f"{cap_note}{limit_note}; this assistant turn was truncated.",
+                    flush=True,
+                )
+            if jsonl_path:
+                _log_event(
+                    jsonl_path,
+                    "generation_truncated",
+                    finish_reason=finish_reason,
+                    generation_tokens=tokens,
+                    max_tokens=max_tokens,
+                    timeout_seconds=timeout,
+                    elapsed_seconds=elapsed,
+                )
 
         previous_conversation = list(conversation)
         conversation = chat.execute_tool_calls(conversation)
@@ -156,6 +195,13 @@ def _run_tool_loop(chat, conversation, max_turns, jsonl_path):
             )
 
         if len(previous_conversation) == len(conversation):
+            if truncated and not _assistant_has_tool_call(assistant_content):
+                print(
+                    "Stopping: truncated generation produced no complete tool call; "
+                    "this is not a finished answer.",
+                    flush=True,
+                )
+                break
             print("user", flush=True)
             break
 
