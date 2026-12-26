@@ -14,7 +14,8 @@ TOOL_END_TOKEN = "</tool_call>"
 # Appended to tool results so the next model turn continues the run loop
 # instead of re-asking for confirmation or narrating without acting.
 TOOL_RESULT_NUDGE = (
-    "\n\n[Tool result above. Next: fix, fetch, run again, or answer — "
+    "\n\n[Tool result above. Next: follow qemu-skill "
+    "(host the next --guide/RUN command), or answer — "
     "one tool call per turn, or give the final answer.]"
 )
 
