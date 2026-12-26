@@ -57,23 +57,31 @@ git submodule update --init --recursive
 ```
 
 # Tools
-The tools are: `read_file`, `read_doc`, `write_file`, `list_files`, `wget`,
-`qemu_fetch`, `qemu_disk`, `clean_tmp`, and `linux`.
+The tools are: `host`, `read_file`, `read_doc`, `write_file`, `list_files`,
+`wget`, `qemu_fetch`, `qemu_disk`, `clean_tmp`, and `linux`.
 
-All tool I/O is confined to `./share/` **except** `read_doc`, which reads
-short allowlisted markdown under `docs/domain/` (disk/mkfs/`/tmp` facts and
-the alpine-static-c exercise runbook). Scripts and downloads live under
-`./share/tmp/`; host fetch caches use `./share/{apk,dl,wheels,modules}` and
-persistent guest installs use `./share/rootfs/`. Subdirectories anywhere under
-`./share/` are allowed. `qemu_disk` creates qcow2 images under `./share/dl/`
-(default **1G**). `linux` accepts optional `attach`, `memory` (default 256),
-and `timeout` (default 300) when sandbox is ON.
+The model is told to load qemu-skill (`vendor/qemu-vm/SKILL.md`) and to run
+that skill’s host commands with `host`. `--guide` RUN lines are host commands
+(`python3 …/sandbox.py`, `qemu-img`, `mkdir`, `rm`, `cp`). `host` uses the
+demo checkout as cwd. `linux` still runs a guest script under `./share/`
+with cwd `./share/tmp`, so a relative `sandbox.py` path fails there.
 
-Every path passed to a tool MUST start with `./share/` — for example
+Share file I/O stays under `./share/`, **except** `read_file` /
+`read_doc name=qemu-skill`, which load `vendor/qemu-vm/SKILL.md`, and
+`read_doc` for short allowlisted markdown under `docs/domain/` (disk/mkfs/`/tmp`
+facts and the alpine-static-c exercise runbook). Scripts and downloads live
+under `./share/tmp/`; host fetch caches use `./share/{apk,dl,wheels,modules}`
+and persistent guest installs use `./share/rootfs/`. Subdirectories anywhere
+under `./share/` are allowed. `qemu_disk` creates qcow2 images under
+`./share/dl/` (default **1G**). `linux` accepts optional `attach`, `memory`
+(default 256), and `timeout` (default 300) when sandbox is ON.
+
+Share paths passed to file tools MUST start with `./share/` — for example
 `./share/a`, `./share/tmp/`, `./share/tmp/run_date.sh`. Bare names, `tmp/...`,
-`share/...` (without `./`), absolute paths, and `..` traversal are all
-rejected. `list_files` returns entries prefixed with `./share/...`;
-directories end with a trailing `/`.
+`share/...` (without `./`), absolute paths, and `..` traversal are rejected
+for those tools. `list_files` returns entries prefixed with `./share/...`;
+directories end with a trailing `/`. `host` commands use the paths qemu-skill
+prints.
 
 LFM3 emits XML tool calls (a superset of `qwen3_coder`). Parameter bodies are
 literal text inside `<parameter=…>` tags (newlines are real newlines, not
@@ -82,9 +90,11 @@ literal text inside `<parameter=…>` tags (newlines are real newlines, not
 accepts MiniCPM first, then LFM3 XML, then the older LFM2.5 pythonic
 `name(key="value")` form as a fallback. See `LFMAGENT.md`.
 
-The `linux` tool runs a script under `./share/`. With sandbox ON it executes
+The `host` tool runs qemu-skill host commands from the checkout. The `linux`
+tool runs a guest script under `./share/`. With sandbox ON it executes
 inside qemu-skill’s guest; with sandbox OFF it uses a host `subprocess`
-(unit-test default). See [Sandbox mode](#sandbox-mode).
+(unit-test default) whose cwd is the script directory `./share/tmp`. See
+[Sandbox mode](#sandbox-mode).
 
 `clean_tmp` removes files under `./share/tmp/` only — never the apk/rootfs/wheels/modules/dl caches.
 
@@ -206,14 +216,14 @@ are **deprecated**; the hot path is qemu-skill only.
 
 # LFMAGENT.md
 Setup the chat context with this file.
-This helps tell the model about the tools.
+This tells the model to load qemu-skill and run its host commands.
 Customize this file to make the model achieve a specific goal.
 
 # Tests
 
 ```bash
 # Unit tests (host linux path; qemu mocked where needed)
-pytest tests/test_tools.py tests/test_qemu_sandbox.py tests/test_alpine_static_c_golden.py -q
+pytest tests/test_tools.py tests/test_qemu_sandbox.py tests/test_alpine_static_c_golden.py tests/test_qemu_skill_host.py -q
 
 # Live model tests (Apple Silicon + MLX)
 pytest tests/test_lfm_chat.py -q
