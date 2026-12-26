@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from typing import List, Dict, Any, Optional
 import json
+import time
 
 from .model import (
     DEFAULT_MODEL_NAME,
@@ -8,18 +9,36 @@ from .model import (
     DEFAULT_TOP_K,
     DEFAULT_REPETITION_PENALTY,
     DEFAULT_MAX_TOKENS,
+    DEFAULT_CONTEXT_TOKENS,
+    DEFAULT_TURN_TIMEOUT_SECONDS,
     MINICPM_TEMPERATURE,
     MINICPM_TOP_P,
     MINICPM_MAX_TOKENS,
+    MINICPM_CONTEXT_TOKENS,
     BACKEND_MLX_VLM,
     BACKEND_MLX_LM,
     resolve_model_name,
     resolve_backend,
 )
-from .tools import TOOLS
+from .tools import TOOLS, extract_minicpm_tool_calls, extract_xml_tool_calls
 
 TOOL_START_TOKEN = "<tool_call>"
 TOOL_END_TOKEN = "</tool_call>"
+
+def _complete_tool_call_ready(content: str) -> bool:
+    """True when the assistant text already contains a complete tool call."""
+    if not content:
+        return False
+    if extract_minicpm_tool_calls(content):
+        return True
+    if extract_xml_tool_calls(content):
+        return True
+    return (
+        "<|tool_call_start|>" in content
+        and "(" in content
+        and ")" in content
+    )
+
 
 # Appended when the active backend is MiniCPM so LFMAGENT.md's LFM3 examples
 # do not win over the native <function name=…><param…> dialect.
@@ -67,9 +86,9 @@ class Chat(BaseChat):
         self.system_content = ""
         self.last_finish_reason = None
         self.last_generation_tokens = 0
-        self.last_max_tokens = (
-            MINICPM_MAX_TOKENS if self.backend == BACKEND_MLX_LM else DEFAULT_MAX_TOKENS
-        )
+        self.last_max_tokens = self.max_tokens_for_backend()
+        self.last_turn_timeout_seconds = DEFAULT_TURN_TIMEOUT_SECONDS
+        self.last_elapsed_seconds = 0.0
 
         # Always load the resolved checkpoint. Callers that need an unloaded
         # instance (unit tests) should use ``Chat.__new__`` / ``LfmChat.__new__``.
@@ -163,18 +182,54 @@ class Chat(BaseChat):
             except TypeError:
                 return apply(chat_messages, add_generation_prompt=True)
 
+    def context_tokens_for_backend(self) -> int:
+        if getattr(self, "backend", None) == BACKEND_MLX_LM:
+            return MINICPM_CONTEXT_TOKENS
+        return DEFAULT_CONTEXT_TOKENS
+
     def max_tokens_for_backend(self) -> int:
         if getattr(self, "backend", None) == BACKEND_MLX_LM:
             return MINICPM_MAX_TOKENS
         return DEFAULT_MAX_TOKENS
 
+    def turn_timeout_seconds(self) -> float:
+        return float(
+            getattr(self, "last_turn_timeout_seconds", None)
+            or DEFAULT_TURN_TIMEOUT_SECONDS
+        )
+
     def generation_truncated(self) -> bool:
-        return getattr(self, "last_finish_reason", None) == "length"
+        return getattr(self, "last_finish_reason", None) in ("length", "timeout")
 
     def _reset_generation_status(self) -> None:
         self.last_finish_reason = None
         self.last_generation_tokens = 0
         self.last_max_tokens = self.max_tokens_for_backend()
+        self.last_turn_timeout_seconds = DEFAULT_TURN_TIMEOUT_SECONDS
+        self.last_elapsed_seconds = 0.0
+
+    def _prompt_token_count(self, prompt: str) -> int:
+        tokenizer = getattr(self, "tokenizer", None) or getattr(
+            self, "processor", None
+        )
+        encode = getattr(tokenizer, "encode", None)
+        if not callable(encode) or not prompt:
+            return 0
+        try:
+            ids = encode(prompt)
+        except Exception:
+            return 0
+        try:
+            return len(ids)
+        except TypeError:
+            return 0
+
+    def max_tokens_for_prompt(self, prompt: str) -> int:
+        """Library max_tokens ceiling: remaining context, not a short demo cap."""
+        remaining = self.context_tokens_for_backend() - self._prompt_token_count(
+            prompt
+        )
+        return max(1, remaining)
 
     def _record_generation_chunk(self, response: Any) -> None:
         """Keep finish_reason even when the terminal chunk has empty text.
@@ -190,6 +245,8 @@ class Chat(BaseChat):
             self.last_generation_tokens = int(tokens)
 
     def _finalize_generation_status(self) -> None:
+        if self.last_finish_reason in ("timeout", "stop"):
+            return
         max_tokens = getattr(self, "last_max_tokens", None) or (
             self.max_tokens_for_backend()
         )
@@ -197,8 +254,39 @@ class Chat(BaseChat):
         if self.last_finish_reason is None and max_tokens and tokens >= max_tokens:
             self.last_finish_reason = "length"
 
+    def _consume_generation_stream(self, stream) -> str:
+        """Read stream chunks until EOS, a complete tool call, or the time limit.
+
+        mlx-lm and mlx-vlm stop on max_tokens / EOS only; they have no wall
+        clock. Closing the generator after a break stops further decoding.
+        """
+        timeout = self.turn_timeout_seconds()
+        started = time.monotonic()
+        assistant_response = ""
+        try:
+            for response in stream:
+                self._record_generation_chunk(response)
+                text = getattr(response, "text", None)
+                if text:
+                    assistant_response += text
+                if _complete_tool_call_ready(assistant_response):
+                    self.last_finish_reason = "stop"
+                    break
+                elapsed = time.monotonic() - started
+                self.last_elapsed_seconds = elapsed
+                if timeout and elapsed >= timeout:
+                    self.last_finish_reason = "timeout"
+                    break
+        finally:
+            closer = getattr(stream, "close", None)
+            if callable(closer):
+                closer()
+            self.last_elapsed_seconds = time.monotonic() - started
+        return assistant_response
+
     def _stream_assistant_text(self, prompt: str) -> str:
         self._reset_generation_status()
+        self.last_max_tokens = self.max_tokens_for_prompt(prompt)
         if self.backend == BACKEND_MLX_LM:
             text = self._stream_assistant_text_mlx_lm(prompt)
         else:
@@ -209,8 +297,7 @@ class Chat(BaseChat):
     def _stream_assistant_text_mlx_vlm(self, prompt: str) -> str:
         from mlx_vlm import stream_generate
 
-        assistant_response = ""
-        for response in stream_generate(
+        stream = stream_generate(
             self.model,
             self.processor,
             prompt,
@@ -219,12 +306,8 @@ class Chat(BaseChat):
             top_k=DEFAULT_TOP_K,
             repetition_penalty=DEFAULT_REPETITION_PENALTY,
             enable_thinking=True,
-        ):
-            self._record_generation_chunk(response)
-            if not response.text:
-                continue
-            assistant_response += response.text
-        return assistant_response
+        )
+        return self._consume_generation_stream(stream)
 
     def _stream_assistant_text_mlx_lm(self, prompt: str) -> str:
         from mlx_lm import stream_generate
@@ -241,16 +324,10 @@ class Chat(BaseChat):
             kwargs["temp"] = MINICPM_TEMPERATURE
             kwargs["top_p"] = MINICPM_TOP_P
 
-        assistant_response = ""
-        for response in stream_generate(
+        stream = stream_generate(
             self.model, self.tokenizer, prompt=prompt, **kwargs
-        ):
-            self._record_generation_chunk(response)
-            text = getattr(response, "text", None)
-            if not text:
-                continue
-            assistant_response += text
-        return assistant_response
+        )
+        return self._consume_generation_stream(stream)
 
     def chat(
         self, messages: List[Dict[str, Any]], canned_response: Optional[str] = None

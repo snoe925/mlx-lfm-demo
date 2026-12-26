@@ -25,18 +25,25 @@ MODEL_ALIASES = {
 }
 
 # Liquid-recommended sampling for LFM3 text via mlx_vlm.generate.
-# Per-turn generation budget: Liquid's MLX quickstart uses --max-tokens 16384.
-# Prefer complete answers over a leftover 2048 demo cap that truncated turns.
+# A normal turn ends when the model stops, a complete tool call is ready,
+# or the wall-clock limit is hit. Token ceilings stay at the checkpoint
+# context so time, not a leftover 2048/16384 cap, is what stops a long answer.
 DEFAULT_TEMPERATURE = 0.1
 DEFAULT_TOP_K = 50
 DEFAULT_REPETITION_PENALTY = 1.1
-DEFAULT_MAX_TOKENS = 16384
+# Hugging Face config.json max_position_embeddings for LFM3-1.7B-MLX-4bit.
+DEFAULT_CONTEXT_TOKENS = 262144
+DEFAULT_MAX_TOKENS = DEFAULT_CONTEXT_TOKENS
 
 # OpenBMB-recommended MiniCPM5-2B Think mode (mlx-lm).
-# Same per-turn budget as LFM3 so both backends can finish long replies.
 MINICPM_TEMPERATURE = 1.0
 MINICPM_TOP_P = 0.95
-MINICPM_MAX_TOKENS = 16384
+# Hugging Face config.json max_position_embeddings for MiniCPM5-2B-MLX.
+MINICPM_CONTEXT_TOKENS = 131072
+MINICPM_MAX_TOKENS = MINICPM_CONTEXT_TOKENS
+
+# Generous per-turn wall clock. Both backends share this default.
+DEFAULT_TURN_TIMEOUT_SECONDS = 15 * 60
 
 
 def resolve_model_name(model_name: str | None = None) -> str:
