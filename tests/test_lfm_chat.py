@@ -77,7 +77,7 @@ def test_lfm_chat_write_a_date_script():
 
 
 def test_lfm_chat_write_a_date_script_and_run():
-    """LfmChat emits and executes a simple linux tool workflow."""
+    """LfmChat emits and executes a qemu-skill host workflow."""
     chat = LfmChat()
     messages = [
         {
@@ -98,11 +98,11 @@ def test_lfm_chat_write_a_date_script_and_run():
     after_run, last = _chat_until_tool_call(
         chat,
         updated_messages,
-        "<function=linux>",
+        "<function=host>",
     )
-    assert "<function=linux>" in last
-    assert "run" in last
-    assert "script_file_name" in last
+    assert "<function=host>" in last
+    assert "sandbox.py" in last
+    assert "-c" in last or "--run-script" in last
     tool_call_result = chat.execute_tool_call(last)
     # The model picks the date format, and the simple tool-call parser
     # truncates content when it encounters unescaped quotes, so we can't

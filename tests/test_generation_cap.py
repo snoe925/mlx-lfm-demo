@@ -81,7 +81,8 @@ def test_consume_stream_stops_on_complete_tool_call():
     chunks = [
         SimpleNamespace(text="<tool_call>\n", finish_reason=None, generation_tokens=1),
         SimpleNamespace(
-            text="<function=linux>\n<parameter=script_file_name>\n./share/tmp/x.sh\n"
+            text="<function=host>\n<parameter=command>\n"
+            "python3 vendor/qemu-vm/scripts/sandbox.py --home ./.qemu-vm -c 'date' --json\n"
             "</parameter>\n</function>\n</tool_call>",
             finish_reason=None,
             generation_tokens=2,
@@ -92,7 +93,7 @@ def test_consume_stream_stops_on_complete_tool_call():
     text = chat._consume_generation_stream(chunks)
 
     assert "SHOULD_NOT_APPEAR" not in text
-    assert "<function=linux>" in text
+    assert "<function=host>" in text
     assert chat.last_finish_reason == "stop"
     assert chat.generation_truncated() is False
 
@@ -143,7 +144,7 @@ class _FakeChat:
     def execute_tool_calls(self, conversation):
         last = conversation[-1]
         content = last.get("content") or ""
-        if last.get("role") == "assistant" and "<function=linux>" in content:
+        if last.get("role") == "assistant" and "<function=host>" in content:
             self.tool_calls += 1
             return list(conversation) + [{"role": "tool", "content": '{"exit_code": 0}'}]
         return conversation
@@ -214,7 +215,7 @@ def test_tool_loop_executes_complete_tool_call_even_if_truncated(capsys):
     chat = _FakeChat(
         [
             {
-                "content": "<tool_call><function=linux><parameter=script_file_name>./share/tmp/x.sh</parameter></function></tool_call>",
+                "content": "<tool_call><function=host><parameter=command>python3 vendor/qemu-vm/scripts/sandbox.py --home ./.qemu-vm -c 'date' --json</parameter></function></tool_call>",
                 "finish_reason": "timeout",
                 "generation_tokens": 80,
                 "elapsed_seconds": 900.0,

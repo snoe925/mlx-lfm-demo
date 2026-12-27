@@ -4,7 +4,7 @@
 
 Toybox has **no** `mkfs.ext4`. Order matters:
 
-1. Host: `qemu_fetch` kind=`apk` items=`e2fsprogs`
+1. Host: `python3 vendor/qemu-vm/scripts/sandbox.py --home ./.qemu-vm --fetch-apk e2fsprogs`
 2. Guest: `sbx-apk add e2fsprogs`
 3. Guest: `sbx-chroot mkfs.ext4 -q -F -L alpine-c /dev/vda`
 
@@ -26,5 +26,5 @@ Always umount (and tear down `sbx-chroot` bind mounts) before power-off.
 | Symptom | Fix |
 | --- | --- |
 | `sh: mkfs.ext4` / exit **127** | Missing `sbx-apk add e2fsprogs` (or fetch). Rewrite script — do not identical retry. |
-| `mount failed` | Disk not formatted, or forgot `attach` |
+| `mount failed` | Disk not formatted, or forgot `--attach` |
 | Packages only on ramdisk rootfs | Use `SBX_ROOT=/mnt/disk sbx-apk add …` |

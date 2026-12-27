@@ -39,29 +39,30 @@ line `hello-static`.
 2. **Copy** the fenced guest scripts from that doc into `write_file`. Do
    **not** invent mkfs / apk / `SBX_ROOT` recipes.
 3. Resume: if `./share/dl/alpine-c.qcow2` already exists, skip create (use
-   `list_files` / `qemu_disk info`) and advance. Never identical failed create.
+   `list_files` / `qemu-img info`) and advance. Never identical failed create.
 4. Compile under ramdisk `/tmp` inside `sbx-chroot`; copy out to
    `/mnt/share/tmp/hello` (see `tmp-ramfs-vs-disk`).
 5. Any **nonzero guest `exit_code`** (including 127): rewrite the script
    (usually missing `sbx-apk add`), then retry — never identical retry.
 
+Every qemu-skill command uses `host` and `--home ./.qemu-vm`.
+
 ### Milestones (advance; do not restart from M1 if later evidence exists)
 
-1. **M1** — `qemu_disk` action=create path=`./share/dl/alpine-c.qcow2` size=`1G`
+1. **M1** — `host` `qemu-img create -f qcow2 ./share/dl/alpine-c.qcow2 1G`
    (skip if present).
-2. **M2** — fetch `e2fsprogs`; copy mkfs script from exercise doc; `linux`
-   attach + memory=`256` + timeout=`120`.
-3. **M3** — fetch `alpine-baselayout busybox`; copy seed script; memory 256,
-   timeout 300.
+2. **M2** — `host` `--fetch-apk e2fsprogs`; copy mkfs script from exercise doc;
+   `host` `--run-script ./share/tmp/m2-mkfs.sh --attach ./share/dl/alpine-c.qcow2 --memory 256 --timeout 120`.
+3. **M3** — fetch `alpine-baselayout busybox`; copy seed script; `--memory 256 --timeout 300`.
 4. **M4–M6** — fetch `gcc musl-dev binutils file`; copy compile script;
-   memory=`512`, timeout=`300`.
+   `--memory 512 --timeout 300`.
 
 ### Rules for this scenario
 
-- Disk create is a **host** tool (`qemu_disk`). Never `dd` a 1G image in 256 MB RAM.
-- Every guest run that needs `/dev/vda` must pass `attach=./share/dl/alpine-c.qcow2`.
-- Keep memory=`256` for mkfs/seed; raise to `512` only for gcc install/compile.
-- Missing binary → `qemu_fetch`; never invent guest network.
+- Disk create is host `qemu-img` via `host`. Never `dd` a 1G image in 256 MB RAM.
+- Every guest run that needs `/dev/vda` must pass `--attach ./share/dl/alpine-c.qcow2`.
+- Keep `--memory 256` for mkfs/seed; raise to `512` only for gcc install/compile.
+- Missing binary → host `--fetch-apk`; never invent guest network.
 - One tool call per turn. After M6 evidence, **answer** with tool JSON quotes.
 - If the same failed tool call repeats twice without changing arguments/script,
   stop and report (anti-spin; guest exit > 0 counts as failure).
@@ -144,7 +145,7 @@ artifact contain `hello-static`; `file` / `readelf` show statically linked;
 host `./share/tmp/hello` present.
 
 **Tool rhythm:** one tool call per turn. Prefer `read_doc` → `list_files` /
-`qemu_disk` → `qemu_fetch` → `write_file` → `linux` → … → answer.
+host `qemu-img` → host `--fetch-apk` → `write_file` → host `--run-script` → … → answer.
 
 **Memory / timeout:** 256 + 120 for mkfs; 256 + 300 for seed; **512** + 300
 for gcc install/compile.
@@ -159,15 +160,17 @@ identical retry.
 ## Ordered steps
 
 1. Optional: `read_doc` `alpine-static-c-exercise` (and domain docs if unsure).
-2. **M1** — If `./share/dl/alpine-c.qcow2` missing: `qemu_disk` create `1G`.
-   If present: skip (or `info`); never identical failed create.
-3. **Fetch** — Prefer few `qemu_fetch` apk lines: `e2fsprogs`, then
+2. **M1** — If `./share/dl/alpine-c.qcow2` missing: host
+   `qemu-img create -f qcow2 ./share/dl/alpine-c.qcow2 1G`.
+   If present: skip (or `qemu-img info`); never identical failed create.
+3. **Fetch** — Prefer few host `--fetch-apk` lines: `e2fsprogs`, then
    `alpine-baselayout busybox`, then `gcc musl-dev binutils file`.
-4. **M2** — Write the mkfs script; `linux` with
-   `attach=./share/dl/alpine-c.qcow2`, memory=`256`, timeout=`120`.
-5. **M3** — Seed script; attach; memory=`256`, timeout=`300`.
+   Always include `--home ./.qemu-vm`.
+4. **M2** — Write the mkfs script; host `--run-script` with
+   `--attach ./share/dl/alpine-c.qcow2 --memory 256 --timeout 120`.
+5. **M3** — Seed script; `--attach`; `--memory 256 --timeout 300`.
 6. **M4–M6** — Compile script (includes install + hello + static proof +
-   copy-out); attach; memory=`512`, timeout=`300`.
+   copy-out); `--attach`; `--memory 512 --timeout 300`.
 7. **Verify** — `list_files ./share/tmp/`; final answer quotes tool JSON
    (`hello-static`, statically linked).
 
@@ -215,19 +218,19 @@ def render_exercise_inject() -> str:
 
 Do not invent mkfs/apk recipes. Use these exact bodies.
 
-### M2 mkfs (linux: attach, memory=256, timeout=120)
+### M2 mkfs (--run-script --attach --memory 256 --timeout 120)
 
 ```
 {SCRIPT_M2_MKFS.rstrip()}
 ```
 
-### M3 seed (linux: attach, memory=256, timeout=300)
+### M3 seed (--run-script --attach --memory 256 --timeout 300)
 
 ```
 {SCRIPT_M3_SEED.rstrip()}
 ```
 
-### M4–M6 compile (linux: attach, memory=512, timeout=300)
+### M4–M6 compile (--run-script --attach --memory 512 --timeout 300)
 
 ```
 {SCRIPT_M4_COMPILE.rstrip()}
