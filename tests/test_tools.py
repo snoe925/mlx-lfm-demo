@@ -401,7 +401,7 @@ def test_extract_minicpm_tool_calls_parses_function_param_and_cdata():
     assert extract_xml_tool_calls(raw) == []
 
 
-def test_tool_call_minicpm_write_file_and_linux():
+def test_tool_call_minicpm_write_file_and_host_guide():
     write_xml = (
         '<function name="write_file">'
         '<param name="file_path">./share/tmp/_minicpm_run.sh</param>'
@@ -416,18 +416,17 @@ def test_tool_call_minicpm_write_file_and_linux():
         assert body.startswith("#!/bin/sh\n")
         assert "minicpm-ok" in body
 
-        tools_module.USE_SANDBOX = False
-        linux_xml = (
-            '<function name="linux">'
-            '<param name="script_file_name">./share/tmp/_minicpm_run.sh</param>'
-            '<param name="action">run</param>'
+        host_xml = (
+            '<function name="host">'
+            '<param name="command">'
+            "python3 vendor/qemu-vm/scripts/sandbox.py --guide"
+            "</param>"
             "</function>"
         )
-        result = json.loads(tool_call(linux_xml))
+        result = json.loads(tool_call(host_xml))
         assert result["exit_code"] == 0
-        assert "minicpm-ok" in result["stdout"]
+        assert "--guide" in result["stdout"]
     finally:
-        tools_module.USE_SANDBOX = False
         if os.path.exists(abs_path):
             os.remove(abs_path)
 
@@ -459,7 +458,7 @@ def test_tool_call_prefers_minicpm_over_lfm3_when_both_present():
             os.remove(abs_path)
 
 
-def test_tool_call_xml_write_file_and_linux():
+def test_tool_call_xml_write_file_and_host_guide():
     write_xml = (
         "<tool_call>\n"
         "<function=write_file>\n"
@@ -479,21 +478,18 @@ def test_tool_call_xml_write_file_and_linux():
         with open(abs_path, "r") as f:
             assert f.read() == "#!/bin/sh\necho ok"
 
-        linux_xml = (
+        host_xml = (
             "<tool_call>\n"
-            "<function=linux>\n"
-            "<parameter=script_file_name>\n"
-            "./share/tmp/_xml_run.sh\n"
-            "</parameter>\n"
-            "<parameter=action>\n"
-            "run\n"
+            "<function=host>\n"
+            "<parameter=command>\n"
+            "python3 vendor/qemu-vm/scripts/sandbox.py --guide\n"
             "</parameter>\n"
             "</function>\n"
             "</tool_call>"
         )
-        result = json.loads(tool_call(linux_xml))
+        result = json.loads(tool_call(host_xml))
         assert result["exit_code"] == 0
-        assert "ok" in result["stdout"]
+        assert "--guide" in result["stdout"]
     finally:
         if os.path.exists(abs_path):
             os.remove(abs_path)
@@ -714,16 +710,15 @@ def test_handle_clean_tmp_preserves_fetch_caches():
                 os.remove(path)
 
 
-def test_tools_schema_includes_qemu_fetch():
+def test_tools_schema_includes_host_not_legacy_qemu_tools():
     names = {t["name"] for t in tools_module.TOOLS}
-    assert "qemu_fetch" in names
-    assert "qemu_disk" in names
-    assert "linux" in names
-    linux = next(t for t in tools_module.TOOLS if t["name"] == "linux")
-    assert "toybox" in linux["description"].lower() or "sandbox" in linux["description"].lower()
-    assert "attach" in linux["parameters"]["properties"]
-    assert "memory" in linux["parameters"]["properties"]
-    assert "timeout" in linux["parameters"]["properties"]
+    assert "host" in names
+    assert "linux" not in names
+    assert "qemu_fetch" not in names
+    assert "qemu_disk" not in names
+    host = next(t for t in tools_module.TOOLS if t["name"] == "host")
+    assert "command" in host["parameters"]["properties"]
+    assert "--run-script" in host["description"]
 
 
 

@@ -9,7 +9,7 @@ artifact contain `hello-static`; `file` / `readelf` show statically linked;
 host `./share/tmp/hello` present.
 
 **Tool rhythm:** one tool call per turn. Prefer `read_doc` → `list_files` /
-`qemu_disk` → `qemu_fetch` → `write_file` → `linux` → … → answer.
+host `qemu-img` → host `--fetch-apk` → `write_file` → host `--run-script` → … → answer.
 
 **Memory / timeout:** 256 + 120 for mkfs; 256 + 300 for seed; **512** + 300
 for gcc install/compile.
@@ -24,15 +24,17 @@ identical retry.
 ## Ordered steps
 
 1. Optional: `read_doc` `alpine-static-c-exercise` (and domain docs if unsure).
-2. **M1** — If `./share/dl/alpine-c.qcow2` missing: `qemu_disk` create `1G`.
-   If present: skip (or `info`); never identical failed create.
-3. **Fetch** — Prefer few `qemu_fetch` apk lines: `e2fsprogs`, then
+2. **M1** — If `./share/dl/alpine-c.qcow2` missing: host
+   `qemu-img create -f qcow2 ./share/dl/alpine-c.qcow2 1G`.
+   If present: skip (or `qemu-img info`); never identical failed create.
+3. **Fetch** — Prefer few host `--fetch-apk` lines: `e2fsprogs`, then
    `alpine-baselayout busybox`, then `gcc musl-dev binutils file`.
-4. **M2** — Write the mkfs script; `linux` with
-   `attach=./share/dl/alpine-c.qcow2`, memory=`256`, timeout=`120`.
-5. **M3** — Seed script; attach; memory=`256`, timeout=`300`.
+   Always include `--home ./.qemu-vm`.
+4. **M2** — Write the mkfs script; host `--run-script` with
+   `--attach ./share/dl/alpine-c.qcow2 --memory 256 --timeout 120`.
+5. **M3** — Seed script; `--attach`; `--memory 256 --timeout 300`.
 6. **M4–M6** — Compile script (includes install + hello + static proof +
-   copy-out); attach; memory=`512`, timeout=`300`.
+   copy-out); `--attach`; `--memory 512 --timeout 300`.
 7. **Verify** — `list_files ./share/tmp/`; final answer quotes tool JSON
    (`hello-static`, statically linked).
 

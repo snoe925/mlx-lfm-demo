@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Scripted Grok-equivalent golden path for the Alpine static-C disk demo (L4).
+"""Scripted golden path for the Alpine static-C disk demo (L4).
 
-Runs M1–M6 without a model: qemu_disk create → fetch → mkfs → seed →
-toolchain+compile+prove. Intended for Mac / Whisp verification.
+Runs M1–M6 without a model via qemu-skill CLI: qemu-img create → --fetch-apk
+→ --run-script mkfs → seed → toolchain+compile+prove.
 
 Usage (from repo root)::
 
@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -26,21 +27,55 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from mlx_lfm_demo import alpine_static_c as scenario  # noqa: E402
-from mlx_lfm_demo import qemu_vm  # noqa: E402
 from mlx_lfm_demo.tools import (  # noqa: E402
     SHARE_TMP,
+    default_qemu_vm_home,
     ensure_share_dirs,
-    handle_qemu_disk,
-    handle_qemu_fetch,
     handle_write_file,
-    set_sandbox_enabled,
 )
+
+SANDBOX = REPO_ROOT / "vendor" / "qemu-vm" / "scripts" / "sandbox.py"
 
 
 def _write_script(rel: str, body: str) -> None:
     result = handle_write_file({"file_path": rel, "content": body})
     if result != "SUCCESS":
         raise SystemExit(f"write_file failed for {rel}: {result}")
+
+
+def _skill(args: list[str], timeout: int = 600) -> dict:
+    home = default_qemu_vm_home()
+    cmd = [sys.executable, str(SANDBOX), "--home", str(home), *args]
+    proc = subprocess.run(
+        cmd,
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env={**os.environ, "QEMU_VM_HOME": str(home)},
+    )
+    payload = (proc.stdout or "").strip()
+    try:
+        result = json.loads(payload) if payload else {}
+    except json.JSONDecodeError:
+        last = payload.splitlines()[-1] if payload else ""
+        try:
+            result = json.loads(last)
+        except json.JSONDecodeError:
+            result = {
+                "stdout": proc.stdout,
+                "stderr": proc.stderr,
+                "exit_code": proc.returncode if proc.returncode != 0 else -1,
+                "error": "qemu-skill returned non-JSON",
+            }
+    if not isinstance(result, dict):
+        result = {"error": "qemu-skill JSON was not an object", "raw": result}
+    if proc.returncode != 0:
+        result.setdefault("ok", False)
+        result.setdefault("exit_code", proc.returncode)
+        if proc.stderr:
+            result.setdefault("stderr", proc.stderr)
+    return result
 
 
 def _require_ok(label: str, result: dict) -> dict:
@@ -71,8 +106,6 @@ def _static_proof(stdout: str, artifact: Path, stderr: str = "") -> None:
         or ("NEEDED" not in text and "Shared library" not in text)
     )
     if not proven and "Dynamic section" in text:
-        # readelf -d with empty NEEDED is OK; Dynamic section alone is fine
-        # if Shared library lines are absent.
         proven = "Shared library:" not in text
     if not proven:
         raise SystemExit(
@@ -90,7 +123,6 @@ def run_golden(
     progress_path: str | None = None,
 ) -> dict:
     ensure_share_dirs()
-    set_sandbox_enabled(True)
     disk = scenario.DEFAULT_DISK_PATH
     log: dict = {"milestones": {}}
 
@@ -99,8 +131,7 @@ def run_golden(
             return
         Path(progress_path).write_text(json.dumps(log, indent=2), encoding="utf-8")
 
-    # M0 — preflight
-    pre = qemu_vm.check_sandbox_preflight()
+    pre = _skill(["--preflight"], timeout=30)
     log["milestones"]["M0"] = pre
     _checkpoint()
     if not pre.get("ok"):
@@ -110,51 +141,74 @@ def run_golden(
             "kernel/toybox missing; run --download-kernel and --download-toybox"
         )
 
-    # M1 — create disk
-    create_params = {
-        "action": "create",
-        "path": disk,
-        "size": scenario.DEFAULT_DISK_SIZE,
-        "format": "qcow2",
-    }
-    if force_disk:
-        create_params["force"] = "true"
     disk_path = Path(REPO_ROOT / "share" / "dl" / "alpine-c.qcow2")
+    disk_path.parent.mkdir(parents=True, exist_ok=True)
     if disk_path.exists() and not force_disk:
-        info = _require_ok("M1-info", handle_qemu_disk({"action": "info", "path": disk}))
-        log["milestones"]["M1"] = {"reused": True, **info}
+        info_proc = subprocess.run(
+            ["qemu-img", "info", "--output=json", str(disk_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        log["milestones"]["M1"] = {
+            "reused": True,
+            "ok": info_proc.returncode == 0,
+            "stdout": info_proc.stdout,
+        }
+        _require_ok("M1-info", log["milestones"]["M1"])
     else:
-        created = _require_ok("M1-create", handle_qemu_disk(create_params))
+        if disk_path.exists() and force_disk:
+            disk_path.unlink()
+        create_proc = subprocess.run(
+            [
+                "qemu-img",
+                "create",
+                "-f",
+                "qcow2",
+                str(disk_path),
+                scenario.DEFAULT_DISK_SIZE,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        created = {
+            "ok": create_proc.returncode == 0,
+            "stdout": create_proc.stdout,
+            "stderr": create_proc.stderr,
+            "exit_code": create_proc.returncode,
+        }
         log["milestones"]["M1"] = created
+        _require_ok("M1-create", created)
     _checkpoint()
 
-    # Host fetches (model-loaded-safe)
     if not skip_fetch:
         for label, items in (
-            ("fetch-e2fs", "e2fsprogs"),
-            ("fetch-seed", "alpine-baselayout busybox"),
-            ("fetch-gcc", "gcc musl-dev binutils file"),
+            ("fetch-e2fs", ["e2fsprogs"]),
+            ("fetch-seed", ["alpine-baselayout", "busybox"]),
+            ("fetch-gcc", ["gcc", "musl-dev", "binutils", "file"]),
         ):
-            print(f"fetching apk: {items}", flush=True)
-            fetched = handle_qemu_fetch({"kind": "apk", "items": items})
+            print(f"fetching apk: {' '.join(items)}", flush=True)
+            fetched = _skill(["--fetch-apk", *items], timeout=600)
             _require_ok(label, fetched)
             log.setdefault("fetches", []).append({"items": items, "ok": True})
             _checkpoint()
 
-    # M2 — mkfs
     m2 = "./share/tmp/m2-mkfs.sh"
     _write_script(m2, scenario.SCRIPT_M2_MKFS)
-    from mlx_lfm_demo.tools import handle_linux_execution
-
     print("M2 mkfs (memory=256)...", flush=True)
-    r2 = handle_linux_execution(
-        {
-            "script_file_name": m2,
-            "action": "run",
-            "attach": disk,
-            "memory": "256",
-            "timeout": "120",
-        }
+    r2 = _skill(
+        [
+            "--run-script",
+            str((REPO_ROOT / "share" / "tmp" / "m2-mkfs.sh").resolve()),
+            "--attach",
+            str(disk_path.resolve()),
+            "--memory",
+            "256",
+            "--timeout",
+            "120",
+        ],
+        timeout=180,
     )
     log["milestones"]["M2"] = {
         "exit_code": r2.get("exit_code"),
@@ -166,18 +220,21 @@ def run_golden(
     if "mkfs ok" not in (r2.get("stdout") or ""):
         raise SystemExit(f"M2 missing 'mkfs ok': {r2}")
 
-    # M3 — seed
     m3 = "./share/tmp/m3-seed.sh"
     _write_script(m3, scenario.SCRIPT_M3_SEED)
     print("M3 seed (memory=256)...", flush=True)
-    r3 = handle_linux_execution(
-        {
-            "script_file_name": m3,
-            "action": "run",
-            "attach": disk,
-            "memory": "256",
-            "timeout": "300",
-        }
+    r3 = _skill(
+        [
+            "--run-script",
+            str((REPO_ROOT / "share" / "tmp" / "m3-seed.sh").resolve()),
+            "--attach",
+            str(disk_path.resolve()),
+            "--memory",
+            "256",
+            "--timeout",
+            "300",
+        ],
+        timeout=360,
     )
     log["milestones"]["M3"] = {
         "exit_code": r3.get("exit_code"),
@@ -189,18 +246,21 @@ def run_golden(
     if "seed ok" not in (r3.get("stdout") or ""):
         raise SystemExit(f"M3 missing 'seed ok': {r3}")
 
-    # M4–M6 — toolchain + static hello
     m4 = "./share/tmp/m4-compile.sh"
     _write_script(m4, scenario.SCRIPT_M4_COMPILE)
     print("M4 compile (memory=512)...", flush=True)
-    r4 = handle_linux_execution(
-        {
-            "script_file_name": m4,
-            "action": "run",
-            "attach": disk,
-            "memory": "512",
-            "timeout": "300",
-        }
+    r4 = _skill(
+        [
+            "--run-script",
+            str((REPO_ROOT / "share" / "tmp" / "m4-compile.sh").resolve()),
+            "--attach",
+            str(disk_path.resolve()),
+            "--memory",
+            "512",
+            "--timeout",
+            "300",
+        ],
+        timeout=360,
     )
     log["milestones"]["M4"] = {
         "exit_code": r4.get("exit_code"),
@@ -219,9 +279,6 @@ def run_golden(
 
     orphans = []
     if shutil.which("pgrep"):
-        # Best-effort: no leftover qemu-system after success.
-        import subprocess
-
         check = subprocess.run(
             ["pgrep", "-lf", "qemu-system"],
             capture_output=True,
@@ -267,7 +324,6 @@ def main() -> int:
             progress_path=args.json_out,
         )
     except SystemExit as exc:
-        # progress_path already has the latest checkpoint; annotate error.
         if args.json_out and Path(args.json_out).is_file():
             try:
                 payload = json.loads(Path(args.json_out).read_text(encoding="utf-8"))

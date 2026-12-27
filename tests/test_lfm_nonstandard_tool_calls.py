@@ -69,12 +69,9 @@ def test_execute_tool_calls_accepts_lfm3_xml_tool_call(monkeypatch):
 def test_execute_tool_call_passes_through_xml_payload(monkeypatch):
     raw_tool_call = (
         "<tool_call>\n"
-        "<function=linux>\n"
-        "<parameter=script_file_name>\n"
-        "./share/tmp/date_script.sh\n"
-        "</parameter>\n"
-        "<parameter=action>\n"
-        "run\n"
+        "<function=host>\n"
+        "<parameter=command>\n"
+        "python3 vendor/qemu-vm/scripts/sandbox.py --home ./.qemu-vm -c 'date' --json\n"
         "</parameter>\n"
         "</function>\n"
         "</tool_call>"

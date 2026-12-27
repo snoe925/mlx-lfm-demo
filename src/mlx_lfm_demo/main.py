@@ -225,30 +225,12 @@ def _run_tool_loop(chat, conversation, max_turns, jsonl_path):
 
 
 def main():
-    # The interactive CLI defaults to sandbox mode because the `linux` tool
-    # can execute arbitrary shell commands; running inside QEMU is the
-    # safer default. Unit tests and other library callers keep the
-    # module-level default of OFF. Users can opt out at launch with
-    # --no-sandbox (or toggle live with the /sandbox command).
     parser = argparse.ArgumentParser(
         prog="mlx-lfm-demo",
         description=(
-            "Interactive LFM chat CLI. The `linux` tool runs scripts inside "
-            "the QEMU sandbox by default; use /sandbox to toggle at runtime."
+            "Interactive LFM chat CLI. Linux commands in the guest go through "
+            "qemu-skill via the host tool."
         ),
-    )
-    parser.add_argument(
-        "--no-sandbox",
-        action="store_true",
-        help=(
-            "Start with sandbox mode OFF so the linux tool runs on the host. "
-            "By default the CLI starts with sandbox mode ON."
-        ),
-    )
-    parser.add_argument(
-        "--sandbox",
-        action="store_true",
-        help="Explicitly start with sandbox mode ON (the default).",
     )
     parser.add_argument(
         "--prompt",
@@ -309,48 +291,16 @@ def main():
     )
     args = parser.parse_args()
 
-    if args.no_sandbox and args.sandbox:
-        parser.error("--sandbox and --no-sandbox are mutually exclusive")
     if args.inject_exercise and args.scenario != "alpine-static-c":
         parser.error("--inject-exercise requires --scenario alpine-static-c")
 
-    tools.set_sandbox_enabled(not args.no_sandbox)
+    tools.ensure_share_dirs()
 
     # Resolve JSONL logging path
     jsonl_path = None if args.no_jsonl else args.jsonl_path
 
-    # If we are starting in sandbox mode, verify QEMU before loading the model.
-    # Missing kernel/toybox are hints (download once into QEMU_VM_HOME); only a
-    # missing qemu-system-aarch64 is fatal for CLI startup.
-    if tools.is_sandbox_enabled():
-        from .qemu_vm import check_sandbox_preflight, default_qemu_vm_home
-
-        tools.ensure_share_dirs()
-        preflight = check_sandbox_preflight()
-        if preflight["ok"]:
-            version_line = preflight["qemu_version"] or "version unknown"
-            print(f"Sandbox preflight OK: {preflight['qemu_path']} ({version_line})")
-            print(f"QEMU_VM_HOME={default_qemu_vm_home()}")
-            for hint in preflight.get("hints") or []:
-                print(f"  note: {hint}")
-        else:
-            print("Sandbox mode is ON but the environment is not ready:")
-            for err in preflight.get("errors") or []:
-                print(f"  - {err}")
-            print(
-                "Re-run with --no-sandbox to skip QEMU, or install qemu-system-aarch64.\n"
-                "First-time guest assets (once per machine):\n"
-                "  export QEMU_VM_HOME=./.qemu-vm\n"
-                "  python3 vendor/qemu-vm/scripts/sandbox.py --home \"$QEMU_VM_HOME\" --preflight\n"
-                "  python3 vendor/qemu-vm/scripts/sandbox.py --home \"$QEMU_VM_HOME\" --download-kernel\n"
-                "  python3 vendor/qemu-vm/scripts/sandbox.py --home \"$QEMU_VM_HOME\" --download-toybox",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-
     # Rotate any existing JSONL log to chat_log.jsonl.N before opening a fresh
-    # one for this session. Done after preflight so we don't churn the log
-    # directory when the CLI is about to exit with a sandbox error.
+    # one for this session.
     if jsonl_path:
         rotated = _rotate_jsonl_log(jsonl_path)
         if rotated:
@@ -426,10 +376,6 @@ def main():
     )
     print("Type '/clear' to clear conversation history.")
     print("Type '/context' to dump conversation context as JSON.")
-    print(
-        "Type '/sandbox' to toggle running the linux tool inside the QEMU sandbox "
-        "(currently " + ("ON" if tools.is_sandbox_enabled() else "OFF") + ")."
-    )
     print("Type '/quit' to exit.")
     print("Type Ctrl+D (Unix) or Ctrl+Z (Windows) to exit.\n")
 
@@ -464,35 +410,6 @@ def main():
             elif line == "/context":
                 # Dump conversation context as JSON
                 print(json.dumps(conversation, indent=2))
-            elif line == "/sandbox" or line.startswith("/sandbox "):
-                # Toggle, or explicitly set, whether the `linux` tool runs
-                # scripts inside the QEMU sandbox. By default the linux tool
-                # runs scripts directly on the host; turning on /sandbox
-                # routes execution through QEMU for isolation at the cost of
-                # substantial latency.
-                arg = line[len("/sandbox") :].strip().lower()
-                if arg in ("", "toggle"):
-                    new_state = not tools.is_sandbox_enabled()
-                elif arg in ("on", "enable", "true", "1", "yes"):
-                    new_state = True
-                elif arg in ("off", "disable", "false", "0", "no"):
-                    new_state = False
-                elif arg in ("status",):
-                    new_state = tools.is_sandbox_enabled()
-                else:
-                    print(
-                        f"Unknown /sandbox argument: {arg!r}. Use on/off/toggle/status."
-                    )
-                    continue
-                tools.set_sandbox_enabled(new_state)
-                print(
-                    "Sandbox mode: "
-                    + (
-                        "ON (linux tool runs via QEMU)"
-                        if new_state
-                        else "OFF (linux tool runs on host)"
-                    )
-                )
             elif line == "/quit":
                 # Exit the program
                 if jsonl_path:

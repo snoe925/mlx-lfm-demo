@@ -1,46 +1,87 @@
 import json
 import re
 import os
+import shlex
 import subprocess
+import sys
 from pathlib import Path
-import stat
 from urllib.parse import urlparse
 from urllib.request import urlopen
 
 # Define the sandbox root and the single user-visible share root.
-# All tool I/O (read/write/list/exec/download/clean) is confined under ./share.
+# Share file I/O (write/list/download/clean) is confined under ./share.
+# read_file / read_doc may also load vendor/qemu-vm/SKILL.md. The host tool
+# runs qemu-skill host commands from the demo checkout (not ./share/tmp).
 # ./share/tmp is the conventional scratch/script location; subdirectories are
-# allowed anywhere under ./share. When sandbox mode is ON, qemu-skill mounts
-# the same tree via <QEMU_VM_HOME>/share (symlinked to ./share).
+# allowed anywhere under ./share. qemu-skill mounts the same tree via
+# <QEMU_VM_HOME>/share (symlinked to ./share).
 SANDBOX_ROOT = os.path.abspath(os.getcwd())
 SHARE_DIRNAME = "share"
 SHARE_ROOT = os.path.join(SANDBOX_ROOT, SHARE_DIRNAME)
 SHARE_TMP = os.path.join(SHARE_ROOT, "tmp")
 
+# Repo checkout that holds LFMAGENT.md and vendor/qemu-vm.
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
 # Host-fetch / guest-install caches under ./share. clean_tmp must never wipe
 # these (it only walks ./share/tmp).
 PROTECTED_SHARE_SUBDIRS = ("apk", "rootfs", "wheels", "modules", "dl")
 
-# Whether the `linux` tool should execute scripts inside the QEMU sandbox.
-# Default is False because QEMU boot is slow and painful in unit tests and
-# most interactive flows. The chat application's `/sandbox` command flips
-# this at runtime via set_sandbox_enabled().
-USE_SANDBOX = False
 
+def default_qemu_vm_home() -> Path:
+    """Resolve the VM home directory (absolute).
 
-def set_sandbox_enabled(enabled):
-    """Enable or disable QEMU sandboxed execution for the `linux` tool.
-
-    Returns the new value of the flag.
+    Honors ``QEMU_VM_HOME`` when set; otherwise ``<repo>/.qemu-vm``.
     """
-    global USE_SANDBOX
-    USE_SANDBOX = bool(enabled)
-    return USE_SANDBOX
+    env = os.environ.get("QEMU_VM_HOME")
+    if env:
+        return Path(env).expanduser().resolve()
+    return (REPO_ROOT / ".qemu-vm").resolve()
 
 
-def is_sandbox_enabled():
-    """True if the `linux` tool will run scripts inside the QEMU sandbox."""
-    return USE_SANDBOX
+def ensure_vm_home_and_share(share_root: str | Path | None = None) -> Path:
+    """Create the VM home and unify ``./share`` with ``<home>/share``.
+
+    Keep the demo ``SHARE_ROOT`` at ``./share`` and make ``<QEMU_VM_HOME>/share``
+    a symlink to that tree so qemu-skill's 9p mount and the file tools agree.
+    """
+    home = default_qemu_vm_home()
+    home.mkdir(parents=True, exist_ok=True)
+
+    if share_root is None:
+        share_path = Path(SHARE_ROOT).resolve()
+    else:
+        share_path = Path(share_root).resolve()
+
+    share_path.mkdir(parents=True, exist_ok=True)
+    (share_path / "tmp").mkdir(parents=True, exist_ok=True)
+    for name in PROTECTED_SHARE_SUBDIRS:
+        (share_path / name).mkdir(parents=True, exist_ok=True)
+
+    vm_share = home / "share"
+    if vm_share.is_symlink():
+        try:
+            if vm_share.resolve() != share_path.resolve():
+                vm_share.unlink()
+                vm_share.symlink_to(share_path, target_is_directory=True)
+        except OSError:
+            pass
+    elif vm_share.exists():
+        if vm_share.resolve() != share_path.resolve():
+            try:
+                if not any(vm_share.iterdir()):
+                    vm_share.rmdir()
+                    vm_share.symlink_to(share_path, target_is_directory=True)
+            except OSError:
+                pass
+    else:
+        try:
+            vm_share.symlink_to(share_path, target_is_directory=True)
+        except OSError:
+            vm_share.mkdir(parents=True, exist_ok=True)
+
+    os.environ.setdefault("QEMU_VM_HOME", str(home))
+    return home
 
 
 def ensure_share_dirs():
@@ -48,12 +89,7 @@ def ensure_share_dirs():
     os.makedirs(SHARE_TMP, exist_ok=True)
     for name in PROTECTED_SHARE_SUBDIRS:
         os.makedirs(os.path.join(SHARE_ROOT, name), exist_ok=True)
-    # Best-effort: keep <QEMU_VM_HOME>/share -> ./share so the guest sees
-    # the same tree. Import is deferred so unit tests without the submodule
-    # still import tools.py.
     try:
-        from .qemu_vm import ensure_vm_home_and_share
-
         ensure_vm_home_and_share(SHARE_ROOT)
     except Exception:
         pass
@@ -251,157 +287,6 @@ def _parse_optional_int(raw, *, default: int, name: str):
         return None, {"error": f"invalid {name}: {raw!r} (expected integer)"}
 
 
-def handle_linux_execution(params):
-    """
-    Executes a script file located under ./share (typically ./share/tmp).
-    The script runs with cwd set to its containing directory.
-
-    Optional sandbox params: ``attach`` (qcow2 as /dev/vda), ``memory``
-    (guest MB, default 256), ``timeout`` (seconds, default 300).
-    """
-    script_file_name = params.get("script_file_name", "")
-    action = params.get("action", "run")
-
-    if not script_file_name:
-        return {"error": "No script_file_name provided"}
-    if "run" not in action:
-        return {"error": f"unknown action {action}"}
-
-    safe = get_safe_path(script_file_name)
-    if safe is None:
-        return {
-            "error": "script_file_name must start with './share' (e.g. './share/tmp/run.sh')"
-        }
-    if not os.path.isfile(safe):
-        return {"error": f"script not found: {script_file_name}"}
-
-    # Note: write_file now stores `content` with real newlines already, since
-    # parse_tool_args decodes backslash escapes at parse time. No post-write
-    # fixup is needed here.
-
-    p = Path(safe)
-    p.chmod(p.stat().st_mode | stat.S_IEXEC)
-
-    # Optional attach / memory / timeout (sandbox path). Host path ignores
-    # attach; timeout still bounds the subprocess when provided.
-    attach = params.get("attach") or None
-    if attach is not None:
-        attach = str(attach).strip() or None
-    if attach is not None:
-        attach_safe = get_safe_path(attach)
-        if attach_safe is None:
-            return {
-                "error": (
-                    "attach must start with './share' "
-                    "(e.g. './share/dl/alpine-c.qcow2')"
-                )
-            }
-        attach = to_display_path(attach_safe, is_dir=False)
-
-    memory_raw = params.get("memory")
-    if memory_raw is None or memory_raw == "":
-        memory = "256"
-    else:
-        memory = str(memory_raw).strip()
-
-    from .qemu_vm import DEFAULT_TIMEOUT_SEC
-
-    timeout, err = _parse_optional_int(
-        params.get("timeout"), default=DEFAULT_TIMEOUT_SEC, name="timeout"
-    )
-    if err is not None:
-        return err
-
-    if USE_SANDBOX:
-        # Route through vendored qemu-skill (Alpine virt + toybox ramdisk).
-        # Host subprocess path below stays for unit tests / --no-sandbox.
-        try:
-            from .qemu_vm import run_script_in_sandbox
-        except ImportError as exc:
-            return {
-                "stdout": "",
-                "stderr": f"qemu_vm adapter unavailable: {exc}",
-                "exit_code": -2,
-            }
-        ensure_share_dirs()
-        return run_script_in_sandbox(
-            str(p), memory=memory, timeout=timeout, attach=attach
-        )
-
-    try:
-        result = subprocess.run(
-            "./" + p.name,
-            shell=True,
-            cwd=str(p.parent),
-            capture_output=True,
-            text=True,
-            timeout=min(timeout, 60) if attach is None else timeout,
-        )
-        return {
-            "stdout": result.stdout,
-            "stderr": result.stderr,
-            "exit_code": result.returncode,
-        }
-    except subprocess.TimeoutExpired:
-        return {"stdout": "", "stderr": "Command timed out", "exit_code": -1}
-    except Exception as e:
-        return {"stdout": "", "stderr": f"Execution failed: {str(e)}", "exit_code": -2}
-
-
-def handle_qemu_disk(params):
-    """Create or inspect a qcow2/raw disk under ./share (typically ./share/dl/)."""
-    action = params.get("action", "create")
-    path = params.get("path", "")
-    size = params.get("size", "1G")
-    fmt = params.get("format", "qcow2")
-    force = str(params.get("force", "")).lower() in ("1", "true", "yes", "on")
-
-    if not path:
-        return {"error": "missing path (e.g. './share/dl/alpine-c.qcow2')"}
-
-    ensure_share_dirs()
-    try:
-        from .qemu_vm import qemu_disk
-    except ImportError as exc:
-        return {"error": f"qemu_vm adapter unavailable: {exc}"}
-
-    return qemu_disk(
-        action=action, path=path, size=size or "1G", format=fmt or "qcow2", force=force
-    )
-
-
-def handle_qemu_fetch(params):
-    """Host-side fetch into ./share caches via qemu-skill (guest has no network)."""
-    kind = params.get("kind", "")
-    raw_items = params.get("items", "")
-    refresh = str(params.get("refresh_index", "")).lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
-
-    if isinstance(raw_items, list):
-        items = [str(x).strip() for x in raw_items if str(x).strip()]
-    elif isinstance(raw_items, str):
-        items = [part for part in raw_items.replace(",", " ").split() if part]
-    else:
-        items = []
-
-    if not kind:
-        return {"error": "missing kind (apk|url|pypi|modules)"}
-    if not items:
-        return {"error": "missing items (space-separated package/URL/module names)"}
-
-    ensure_share_dirs()
-    try:
-        from .qemu_vm import qemu_fetch
-    except ImportError as exc:
-        return {"error": f"qemu_vm adapter unavailable: {exc}"}
-
-    return qemu_fetch(kind=kind, items=items, refresh_index=refresh)
-
-
 def handle_list_files(params):
     location = params.get("location")
     if not location:
@@ -432,10 +317,24 @@ def handle_read_file(params):
     if not path_str:
         return {"error": "missing file_path"}
 
+    if _is_qemu_skill_read_path(path_str):
+        skill = find_qemu_skill_path()
+        if skill is None:
+            return {
+                "error": (
+                    "qemu-skill not found at vendor/qemu-vm/SKILL.md "
+                    "(init the vendor/qemu-vm git submodule)"
+                )
+            }
+        return _read_text_file_capped(skill)
+
     path = get_safe_path(path_str)
     if path is None:
         return {
-            "error": "file_path must start with './share' (e.g. './share/tmp/foo.sh')"
+            "error": (
+                "file_path must start with './share' "
+                "(e.g. './share/tmp/foo.sh'), or be vendor/qemu-vm/SKILL.md"
+            )
         }
     try:
         with open(path, "r") as f:
@@ -445,12 +344,240 @@ def handle_read_file(params):
 
 
 # ---------------------------------------------------------------------------
+# qemu-skill SKILL.md + host commands
+# ---------------------------------------------------------------------------
+
+READ_DOC_MAX_BYTES = 32 * 1024
+READ_DOC_TRUNCATION_MARKER = "\n\n[truncated: doc exceeds 32 KiB cap]\n"
+
+QEMU_SKILL_REL = Path("vendor") / "qemu-vm" / "SKILL.md"
+QEMU_SKILL_READ_NAMES = frozenset(
+    {
+        "qemu-skill",
+        "qemu-vm",
+        "SKILL",
+        "SKILL.md",
+    }
+)
+QEMU_SKILL_READ_PATHS = frozenset(
+    {
+        "vendor/qemu-vm/SKILL.md",
+        "./vendor/qemu-vm/SKILL.md",
+    }
+)
+
+# Host RUN lines from qemu-skill --guide, plus the same commands in SKILL.md.
+HOST_COMMAND_TIMEOUT_SEC = 600
+_HOST_ALLOWED_BINARIES = frozenset({"python3", "mkdir", "qemu-img", "rm", "cp"})
+
+
+def demo_checkout_root() -> Path:
+    """Repo checkout that holds LFMAGENT.md and vendor/qemu-vm."""
+    pkg_root = Path(__file__).resolve().parents[2]
+    if (pkg_root / "LFMAGENT.md").is_file():
+        return pkg_root
+    return Path.cwd().resolve()
+
+
+def vendor_sandbox_path() -> Path:
+    return (demo_checkout_root() / "vendor" / "qemu-vm" / "scripts" / "sandbox.py").resolve()
+
+
+def find_qemu_skill_path() -> Path | None:
+    """Locate vendor/qemu-vm/SKILL.md relative to cwd or this repo."""
+    candidates = [
+        Path.cwd() / QEMU_SKILL_REL,
+        demo_checkout_root() / QEMU_SKILL_REL,
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
+def _is_qemu_skill_read_path(path_str: str) -> bool:
+    if not isinstance(path_str, str):
+        return False
+    raw = path_str.strip()
+    if raw in QEMU_SKILL_READ_PATHS:
+        return True
+    skill = find_qemu_skill_path()
+    if skill is None:
+        return False
+    try:
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            candidate = (demo_checkout_root() / candidate).resolve()
+        else:
+            candidate = candidate.resolve()
+        return candidate == skill
+    except (OSError, RuntimeError):
+        return False
+
+
+def _read_text_file_capped(path: Path) -> str | dict:
+    try:
+        data = path.read_bytes()
+    except OSError as e:
+        return {"error": str(e)}
+    truncated = False
+    if len(data) > READ_DOC_MAX_BYTES:
+        data = data[:READ_DOC_MAX_BYTES]
+        truncated = True
+    text = data.decode("utf-8", errors="replace")
+    if truncated:
+        text = text + READ_DOC_TRUNCATION_MARKER
+    return text
+
+
+def _resolve_host_sandbox_script(token: str) -> Path | None:
+    """Return the vendored sandbox.py path if token names that file."""
+    vendor = vendor_sandbox_path()
+    if not vendor.is_file():
+        return None
+    raw = Path(token).expanduser()
+    candidates = []
+    if raw.is_absolute():
+        candidates.append(raw)
+    else:
+        checkout = demo_checkout_root()
+        skill_dir = checkout / "vendor" / "qemu-vm"
+        candidates.extend(
+            [
+                checkout / raw,
+                skill_dir / raw,
+                Path.cwd() / raw,
+            ]
+        )
+        if token in {"scripts/sandbox.py", "./scripts/sandbox.py"}:
+            candidates.append(skill_dir / "scripts" / "sandbox.py")
+    for candidate in candidates:
+        try:
+            if candidate.resolve() == vendor:
+                return vendor
+        except (OSError, RuntimeError):
+            continue
+    return None
+
+
+def _default_home_alias(path_str: str) -> bool:
+    """True if path_str is qemu-skill's default ~/.qemu-vm home."""
+    try:
+        resolved = Path(path_str).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return False
+    default_home = (Path.home() / ".qemu-vm").resolve()
+    return resolved == default_home
+
+
+def _ensure_sandbox_home(argv: list[str]) -> list[str]:
+    """Force vendored sandbox.py commands onto this demo's VM home."""
+    home = str(ensure_vm_home_and_share(SHARE_ROOT))
+    out = list(argv)
+    if "--home" in out:
+        idx = out.index("--home")
+        if idx + 1 < len(out) and _default_home_alias(out[idx + 1]):
+            out[idx + 1] = home
+        elif idx + 1 >= len(out):
+            out.append(home)
+        return out
+    # Insert after the script path: python3 sandbox.py --home HOME ...
+    return out[:2] + ["--home", home] + out[2:]
+
+
+def _validate_host_argv(argv: list[str]) -> tuple[list[str] | None, str | None]:
+    """Validate one host argv. Return (rewritten_argv, error)."""
+    if not argv:
+        return [], None
+    binary = Path(argv[0]).name
+    if binary not in _HOST_ALLOWED_BINARIES:
+        return None, (
+            f"host command {binary!r} is not a qemu-skill host command; "
+            "use python3 vendor/qemu-vm/scripts/sandbox.py, mkdir, qemu-img, rm, or cp"
+        )
+    if binary == "python3":
+        if len(argv) < 2:
+            return None, "python3 host commands must run vendor/qemu-vm/scripts/sandbox.py"
+        resolved = _resolve_host_sandbox_script(argv[1])
+        if resolved is None:
+            return None, (
+                "python3 host commands must run the vendored qemu-skill "
+                "script vendor/qemu-vm/scripts/sandbox.py"
+            )
+        rewritten = [sys.executable, str(resolved), *argv[2:]]
+        return _ensure_sandbox_home(rewritten), None
+    return argv, None
+
+
+def handle_host_command(params):
+    """Run qemu-skill host commands from the demo checkout (not ./share/tmp)."""
+    command = params.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return {"error": "missing command (paste the qemu-skill RUN line)"}
+
+    timeout, err = _parse_optional_int(
+        params.get("timeout"), default=HOST_COMMAND_TIMEOUT_SEC, name="timeout"
+    )
+    if err is not None:
+        return err
+    if timeout is None or timeout <= 0:
+        return {"error": f"invalid timeout: {params.get('timeout')!r}"}
+
+    lines = []
+    for raw_line in command.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        try:
+            argv = shlex.split(stripped)
+        except ValueError as e:
+            return {"error": f"could not parse host command: {e}", "command": stripped}
+        rewritten, line_err = _validate_host_argv(argv)
+        if line_err is not None:
+            return {"error": line_err, "command": stripped}
+        if rewritten:
+            lines.append(rewritten)
+    if not lines:
+        return {"error": "missing command (paste the qemu-skill RUN line)"}
+
+    ensure_share_dirs()
+    stdout_parts = []
+    stderr_parts = []
+    last_code = 0
+    try:
+        for argv in lines:
+            result = subprocess.run(
+                argv,
+                cwd=str(demo_checkout_root()),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env={**os.environ, "QEMU_VM_HOME": str(default_qemu_vm_home())},
+            )
+            if result.stdout:
+                stdout_parts.append(result.stdout)
+            if result.stderr:
+                stderr_parts.append(result.stderr)
+            last_code = result.returncode
+            if last_code != 0:
+                break
+        return {
+            "stdout": "".join(stdout_parts),
+            "stderr": "".join(stderr_parts),
+            "exit_code": last_code,
+            "cwd": str(demo_checkout_root()),
+        }
+    except subprocess.TimeoutExpired:
+        return {"stdout": "", "stderr": "Command timed out", "exit_code": -1}
+    except Exception as e:
+        return {"stdout": "", "stderr": f"Execution failed: {str(e)}", "exit_code": -2}
+
+
+# ---------------------------------------------------------------------------
 # read_doc: allowlisted host docs under docs/domain/ (not ./share)
 # ---------------------------------------------------------------------------
 
 DOMAIN_DOCS_REL = Path("docs") / "domain"
-READ_DOC_MAX_BYTES = 32 * 1024
-READ_DOC_TRUNCATION_MARKER = "\n\n[truncated: doc exceeds 32 KiB cap]\n"
 
 
 def find_domain_docs_root() -> Path | None:
@@ -533,14 +660,53 @@ def _resolve_domain_doc_path(
     return candidate
 
 
+def _is_qemu_skill_doc_request(*, name: str | None, path: str | None) -> bool:
+    if name:
+        key = name.strip()
+        if key.endswith(".md"):
+            key = key[: -len(".md")]
+        if key in QEMU_SKILL_READ_NAMES or key.lower() in {
+            n.lower() for n in QEMU_SKILL_READ_NAMES
+        }:
+            return True
+    if path and _is_qemu_skill_read_path(path):
+        return True
+    return False
+
+
+def _read_qemu_skill_doc() -> dict:
+    skill = find_qemu_skill_path()
+    if skill is None:
+        return {
+            "error": (
+                "qemu-skill not found at vendor/qemu-vm/SKILL.md "
+                "(init the vendor/qemu-vm git submodule)"
+            )
+        }
+    text = _read_text_file_capped(skill)
+    if isinstance(text, dict):
+        return text
+    return {
+        "ok": True,
+        "name": "qemu-skill",
+        "path": "vendor/qemu-vm/SKILL.md",
+        "content": text,
+    }
+
+
 def handle_read_doc(params):
-    """Read a short domain/exercise doc shipped under docs/domain/."""
+    """Read qemu-skill SKILL.md or a short domain doc under docs/domain/."""
     name = params.get("name")
     path = params.get("path")
     if name is not None and not isinstance(name, str):
         return {"error": "name must be a string"}
     if path is not None and not isinstance(path, str):
         return {"error": "path must be a string"}
+
+    if name and path:
+        return {"error": "provide either name or path, not both"}
+    if _is_qemu_skill_doc_request(name=name or None, path=path or None):
+        return _read_qemu_skill_doc()
 
     root = find_domain_docs_root()
     if root is None:
@@ -581,7 +747,7 @@ def handle_read_doc(params):
 # A shebang line MUST be terminated by a newline (or at minimum a space
 # before any interpreter args) for the kernel to execve it correctly. When
 # the model forgets the `\n`, the resulting script looks like a single
-# very long command name and the `linux` tool fails with "command not
+# very long command name and a later guest run fails with "command not
 # found" / "no such file". Normalising at write time is strictly safer
 # than writing the broken file and letting the model try to debug it.
 # NOTE: keep longer / more specific entries FIRST so the prefix match does
@@ -813,15 +979,13 @@ def handle_wget(params):
 
 # Map tool names to their handler functions
 TOOL_HANDLERS = {
-    "linux": handle_linux_execution,
+    "host": handle_host_command,
     "list_files": handle_list_files,
     "read_file": handle_read_file,
     "read_doc": handle_read_doc,
     "write_file": handle_write_file,
     "wget": handle_wget,
     "clean_tmp": handle_clean_tmp,
-    "qemu_fetch": handle_qemu_fetch,
-    "qemu_disk": handle_qemu_disk,
 }
 
 
@@ -1081,129 +1245,35 @@ def tool_call(tool_call_str):
 
 TOOLS = [
     {
-        "name": "linux",
+        "name": "host",
         "description": (
-            "Runs a shell script under ./share (typically ./share/tmp). "
-            "With sandbox ON the guest is toybox sh (no network, cwd is share tmp); "
-            "returns JSON {stdout, stderr, exit_code, console_log?}. "
-            "Optional attach=./share/dl/*.qcow2 exposes the disk as /dev/vda. "
-            "Default memory=256; use memory=512 for gcc install/compile. "
-            "Default timeout=300. If a binary is missing, use qemu_fetch on the "
-            "host then retry (e.g. sbx-apk add after fetch-apk). Long logic: "
-            "write a helper and run via sbx-chroot sh after busybox is installed."
+            "Run a qemu-skill host command from the demo checkout. Use this for "
+            "SKILL.md host lines and every --guide RUN/NEXT command "
+            "(python3 vendor/qemu-vm/scripts/sandbox.py, mkdir, qemu-img, rm, cp). "
+            "cwd is the repo root, not ./share/tmp. Missing --home is filled with "
+            "./.qemu-vm. To run a Linux command in the guest: "
+            "python3 vendor/qemu-vm/scripts/sandbox.py --home ./.qemu-vm -c '...' --json "
+            "or --run-script ./share/tmp/task.sh. Default timeout=600. "
+            "Returns JSON {stdout, stderr, exit_code, cwd}."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "script_file_name": {
+                "command": {
                     "type": "string",
                     "description": (
-                        "Path to the script; MUST start with './share/' "
-                        "(e.g. './share/tmp/run.sh'). First create it with write_file."
-                    ),
-                },
-                "action": {
-                    "type": "string",
-                    "enum": ["run"],
-                    "description": "run action will run the script.",
-                },
-                "attach": {
-                    "type": "string",
-                    "description": (
-                        "Optional qcow2/raw disk under ./share to attach as "
-                        "/dev/vda (e.g. './share/dl/alpine-c.qcow2')."
-                    ),
-                },
-                "memory": {
-                    "type": "string",
-                    "description": (
-                        "Optional guest RAM in MB (default '256'). Use '512' "
-                        "for gcc install/compile on 8 GB Macs."
+                        "Exact host command or RUN block from qemu-skill. "
+                        "May contain multiple lines. Do not wrap it in a ./share/tmp script."
                     ),
                 },
                 "timeout": {
                     "type": "string",
                     "description": (
-                        "Optional guest timeout in seconds (default '300')."
+                        "Optional host timeout in seconds (default '600')."
                     ),
                 },
             },
-            "required": ["script_file_name", "action"],
-        },
-    },
-    {
-        "name": "qemu_disk",
-        "description": (
-            "Host-only disk image helper via qemu-img. "
-            "action=create makes a qcow2 under ./share/dl/ (default size 1G); "
-            "action=info returns qemu-img JSON. Never create huge disks inside "
-            "the guest ramdisk."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["create", "info"],
-                    "description": "create a new image, or info on an existing one.",
-                },
-                "path": {
-                    "type": "string",
-                    "description": (
-                        "Disk path under ./share (e.g. './share/dl/alpine-c.qcow2')."
-                    ),
-                },
-                "size": {
-                    "type": "string",
-                    "description": "For create: size string (default '1G').",
-                },
-                "format": {
-                    "type": "string",
-                    "enum": ["qcow2", "raw"],
-                    "description": "For create: image format (default qcow2).",
-                },
-                "force": {
-                    "type": "string",
-                    "description": (
-                        "Optional. Set to 'true' to overwrite an existing disk "
-                        "(confirm with the user first)."
-                    ),
-                },
-            },
-            "required": ["action", "path"],
-        },
-    },
-    {
-        "name": "qemu_fetch",
-        "description": (
-            "Host-only download into ./share caches for the offline QEMU guest. "
-            "kind=apk -> ./share/apk (then guest: sbx-apk add ...); "
-            "kind=url -> ./share/dl; kind=pypi -> ./share/wheels; "
-            "kind=modules -> ./share/modules. Guest has no network."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "kind": {
-                    "type": "string",
-                    "enum": ["apk", "url", "pypi", "modules"],
-                    "description": "Which fetch backend to use.",
-                },
-                "items": {
-                    "type": "string",
-                    "description": (
-                        "Space-separated package names, URLs, or module names "
-                        "(e.g. 'python3 gcc' or 'https://example.com/a.tgz')."
-                    ),
-                },
-                "refresh_index": {
-                    "type": "string",
-                    "description": (
-                        "Optional. For kind=apk, set to 'true' to re-download APKINDEX."
-                    ),
-                },
-            },
-            "required": ["kind", "items"],
+            "required": ["command"],
         },
     },
     {
@@ -1228,7 +1298,10 @@ TOOLS = [
     },
     {
         "name": "read_file",
-        "description": "Reads the content of a file under ./share.",
+        "description": (
+            "Reads a file under ./share, or the qemu-skill file "
+            "vendor/qemu-vm/SKILL.md."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -1236,7 +1309,8 @@ TOOLS = [
                     "type": "string",
                     "description": (
                         "Path to a file; MUST start with './share/' "
-                        "(e.g. './share/tmp/foo.sh')."
+                        "(e.g. './share/tmp/foo.sh'), or be "
+                        "'vendor/qemu-vm/SKILL.md' to load qemu-skill."
                     ),
                 }
             },
@@ -1246,10 +1320,9 @@ TOOLS = [
     {
         "name": "read_doc",
         "description": (
-            "Read a short domain/exercise doc shipped under docs/domain/ "
-            "(host checkout; not ./share). Use name=alpine-static-c-exercise "
-            "(or qemu-disk-images, linux-filesystems, tmp-ramfs-vs-disk) before "
-            "writing guest mkfs/apk scripts. Provide name OR path, not both."
+            "Load qemu-skill with name=qemu-skill (vendor/qemu-vm/SKILL.md), "
+            "or read a short domain/exercise doc under docs/domain/. "
+            "Provide name OR path, not both."
         ),
         "parameters": {
             "type": "object",
@@ -1257,14 +1330,15 @@ TOOLS = [
                 "name": {
                     "type": "string",
                     "description": (
-                        "Doc key from docs/domain/README.md "
-                        "(e.g. 'alpine-static-c-exercise')."
+                        "Doc key: 'qemu-skill' for vendor/qemu-vm/SKILL.md, "
+                        "or a docs/domain/ key such as 'alpine-static-c-exercise'."
                     ),
                 },
                 "path": {
                     "type": "string",
                     "description": (
-                        "Repo-relative path under docs/domain/ "
+                        "Repo-relative path: 'vendor/qemu-vm/SKILL.md' or a "
+                        "path under docs/domain/ "
                         "(e.g. 'docs/domain/tmp-ramfs-vs-disk.md')."
                     ),
                 },
